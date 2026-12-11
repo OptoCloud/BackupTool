@@ -37,7 +37,7 @@ pub struct GenerationInput<'a> {
     /// symlink table is written.
     pub version: u16,
     pub created_at: u64,
-    pub strings: &'a [&'a str],
+    pub strings: &'a [&'a [u8]],
     pub blobs: &'a [BlobEntry],
     pub blob_hashes: &'a [[u8; 32]],
     pub dirs: &'a [DirectoryEntry],

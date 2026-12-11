@@ -2,13 +2,15 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct StringInterner {
-    map: HashMap<String, u32>, // single owned copy
+    map: HashMap<Vec<u8>, u32>, // single owned copy
     total_bytes: u32,
 }
 
 #[allow(dead_code)] // count/bytes_len/get_index kept for external callers; exercised by tests
 impl StringInterner {
-    pub fn intern(&mut self, s: &str) -> u32 {
+    /// Interns raw bytes: UTF-8 text, or a name from `bpfs_core::strings::os_to_bytes`.
+    pub fn intern(&mut self, s: impl AsRef<[u8]>) -> u32 {
+        let s = s.as_ref();
         if let Some(&idx) = self.map.get(s) {
             return idx;
         }
@@ -19,7 +21,7 @@ impl StringInterner {
             .total_bytes
             .checked_add(s.len() as u32)
             .expect("total string bytes overflow");
-        self.map.insert(s.to_owned(), idx);
+        self.map.insert(s.to_vec(), idx);
         idx
     }
 
@@ -34,8 +36,8 @@ impl StringInterner {
     }
 
     /// Returns strings ordered by their assigned index (index == position).
-    pub fn as_strs(&self) -> Vec<&str> {
-        let mut out = vec![""; self.map.len()];
+    pub fn as_slices(&self) -> Vec<&[u8]> {
+        let mut out: Vec<&[u8]> = vec![&[]; self.map.len()];
         for (s, &idx) in &self.map {
             out[idx as usize] = s;
         }
@@ -43,8 +45,8 @@ impl StringInterner {
     }
 
     #[inline]
-    pub fn get_index(&self, s: &str) -> Option<u32> {
-        self.map.get(s).copied()
+    pub fn get_index(&self, s: impl AsRef<[u8]>) -> Option<u32> {
+        self.map.get(s.as_ref()).copied()
     }
 }
 
@@ -71,13 +73,13 @@ mod tests {
     }
 
     #[test]
-    fn as_strs_matches_indices() {
+    fn as_slices_matches_indices() {
         let mut i = StringInterner::default();
         let ia = i.intern("alpha");
-        let ib = i.intern("beta");
-        let strs = i.as_strs();
-        assert_eq!(strs[ia as usize], "alpha");
-        assert_eq!(strs[ib as usize], "beta");
+        let ib = i.intern(b"be\xfft");
+        let strs = i.as_slices();
+        assert_eq!(strs[ia as usize], b"alpha");
+        assert_eq!(strs[ib as usize], b"be\xfft");
     }
 
     #[test]

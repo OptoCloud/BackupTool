@@ -32,9 +32,9 @@ pub fn resolve_dir_path(gen: &Generation, dir_idx: u32) -> Result<PathBuf> {
             .dirs
             .get(idx as usize)
             .ok_or(ArchiveError::IndexOutOfBounds("DirectoryEntry.parent_id"))?;
-        let name = gen.strings.get(d.name_stridx)?;
+        let name = gen.strings.get_os(d.name_stridx)?;
         if !name.is_empty() {
-            parts.push(name.to_string());
+            parts.push(name);
         }
         cur = if d.parent_id == NO_PARENT {
             None
@@ -54,7 +54,7 @@ pub fn current_files(gen: &Generation) -> Result<Vec<ResolvedFile>> {
     let mut out = Vec::with_capacity(gen.files.len());
     for (idx, f) in gen.files.iter().enumerate() {
         let dir_path = resolve_dir_path(gen, f.dir_idx)?;
-        let name = gen.strings.get(f.name_stridx)?;
+        let name = gen.strings.get_os(f.name_stridx)?;
         out.push(ResolvedFile {
             path: dir_path.join(name),
             file_idx: idx,
@@ -77,8 +77,8 @@ pub fn current_symlinks(gen: &Generation) -> Result<Vec<ResolvedSymlink>> {
     for l in &gen.symlinks {
         let dir_path = resolve_dir_path(gen, l.dir_idx)?;
         out.push(ResolvedSymlink {
-            path: dir_path.join(gen.strings.get(l.name_stridx)?),
-            target: PathBuf::from(gen.strings.get(l.target_stridx)?),
+            path: dir_path.join(gen.strings.get_os(l.name_stridx)?),
+            target: PathBuf::from(gen.strings.get_os(l.target_stridx)?),
             target_is_dir: l.target_is_dir(),
         });
     }
@@ -581,5 +581,69 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, PathBuf::from("a.txt"));
         assert!(archive.latest().symlinks.is_empty());
+    }
+
+    /// Creates a tree with non-UTF-8 names, or returns `None` if the
+    /// filesystem refuses them (macOS requires UTF-8).
+    #[cfg(unix)]
+    fn non_utf8_tree() -> Option<(tempfile::TempDir, PathBuf, PathBuf, PathBuf)> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let src = tempdir().unwrap();
+        let dir = PathBuf::from(OsStr::from_bytes(b"d\xfe"));
+        let file = dir.join(OsStr::from_bytes(b"caf\xe9.txt"));
+        let link = PathBuf::from(OsStr::from_bytes(b"l\xff"));
+        fs::create_dir(src.path().join(&dir)).ok()?;
+        fs::write(src.path().join(&file), b"latin-1").unwrap();
+        std::os::unix::fs::symlink(&file, src.path().join(&link)).unwrap();
+        Some((src, dir, file, link))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_names_roundtrip_exactly() {
+        let Some((src, _dir, file, link)) = non_utf8_tree() else {
+            return;
+        };
+        let archive = pack_tree(src.path());
+        let files = current_files(archive.latest()).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, file);
+        let links = current_symlinks(archive.latest()).unwrap();
+        assert_eq!((&links[0].path, &links[0].target), (&link, &file));
+
+        let dest = tempdir().unwrap();
+        extract_all(&archive, dest.path(), false).unwrap();
+        assert_eq!(fs::read(dest.path().join(&file)).unwrap(), b"latin-1");
+        assert_eq!(fs::read_link(dest.path().join(&link)).unwrap(), file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn version_2_refuses_non_utf8_names() {
+        let Some((src, ..)) = non_utf8_tree() else {
+            return;
+        };
+        let policy = DefaultCompressionPolicy {
+            incompressible_entropy: 96.25,
+        };
+        let err = pack_directory(
+            &mut Vec::new(),
+            src.path(),
+            false,
+            PackOptions {
+                format_version: 2,
+                generation_idx: 0,
+                previous_integrity_hash: [0u8; 32],
+                policy: &policy,
+                compression: CompressionType::Zstd,
+                block_size: DATA_BLOCK_SIZE,
+                signing_key: None,
+                existing_blobs: &NoExistingBlobs,
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
     }
 }

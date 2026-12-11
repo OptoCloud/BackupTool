@@ -23,7 +23,7 @@ impl<'a> io::Write for HasherSink<'a> {
 ///
 /// Layout: `u32 count, StringEntry lookup[count], u32 uncompressed_size,
 /// u32 stored_size, u8 chunk[stored_size], u8 hash[32]`.
-pub fn read_string_section<R: Read>(reader: &mut R) -> io::Result<Vec<String>> {
+pub fn read_string_section<R: Read>(reader: &mut R) -> io::Result<Vec<Vec<u8>>> {
     let mut hasher = Sha256::new();
     let mut sink = HasherSink {
         hasher: &mut hasher,
@@ -92,10 +92,7 @@ pub fn read_string_section<R: Read>(reader: &mut R) -> io::Result<Vec<String>> {
                 "string data out of range",
             ));
         }
-        strings.push(
-            String::from_utf8(heap[start..end].to_vec())
-                .map_err(|_| Error::new(ErrorKind::InvalidData, "invalid UTF-8 in string heap"))?,
-        );
+        strings.push(heap[start..end].to_vec());
     }
 
     Ok(strings)
@@ -106,29 +103,29 @@ mod tests {
     use super::*;
     use bpfs_pack::encode::strings::write_string_section;
 
+    fn roundtrip(items: &[&[u8]]) -> Vec<Vec<u8>> {
+        let mut buf = Vec::new();
+        write_string_section(&mut buf, items).unwrap();
+        read_string_section(&mut &buf[..]).unwrap()
+    }
+
     #[test]
     fn roundtrip_basic_strings() {
-        let mut buf = Vec::new();
-        write_string_section(&mut buf, &["hello", "world", ""]).unwrap();
-        let strings = read_string_section(&mut &buf[..]).unwrap();
         assert_eq!(
-            strings,
-            vec!["hello".to_string(), "world".to_string(), "".to_string()]
+            roundtrip(&[b"hello", b"world", b""]),
+            [b"hello".to_vec(), b"world".to_vec(), Vec::new()]
         );
     }
 
     #[test]
     fn roundtrip_empty() {
-        let mut buf = Vec::new();
-        write_string_section(&mut buf, &[]).unwrap();
-        let strings = read_string_section(&mut &buf[..]).unwrap();
-        assert!(strings.is_empty());
+        assert!(roundtrip(&[]).is_empty());
     }
 
     #[test]
     fn detects_corruption() {
         let mut buf = Vec::new();
-        write_string_section(&mut buf, &["hello"]).unwrap();
+        write_string_section(&mut buf, &[b"hello"]).unwrap();
         let last = buf.len() - 1;
         buf[last] ^= 0xFF;
         assert!(read_string_section(&mut &buf[..]).is_err());
@@ -136,22 +133,21 @@ mod tests {
 
     #[test]
     fn roundtrip_many_strings() {
-        let owned: Vec<String> = (0..500).map(|i| format!("string_{i}")).collect();
-        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-        let mut buf = Vec::new();
-        write_string_section(&mut buf, &refs).unwrap();
-        let strings = read_string_section(&mut &buf[..]).unwrap();
-        assert_eq!(strings, owned);
+        let owned: Vec<Vec<u8>> = (0..500)
+            .map(|i| format!("string_{i}").into_bytes())
+            .collect();
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        assert_eq!(roundtrip(&refs), owned);
     }
 
     #[test]
-    fn roundtrip_utf8() {
-        let mut buf = Vec::new();
-        write_string_section(&mut buf, &["🌍🚀", "café", "普通话"]).unwrap();
-        let strings = read_string_section(&mut &buf[..]).unwrap();
-        assert_eq!(
-            strings,
-            vec!["🌍🚀".to_string(), "café".to_string(), "普通话".to_string()]
-        );
+    fn roundtrip_utf8_and_raw_bytes() {
+        let items: [&[u8]; 4] = [
+            "🌍🚀".as_bytes(),
+            "café".as_bytes(),
+            "普通话".as_bytes(),
+            b"bad\xff",
+        ];
+        assert_eq!(roundtrip(&items), items.map(<[u8]>::to_vec));
     }
 }

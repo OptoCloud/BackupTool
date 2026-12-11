@@ -10,8 +10,11 @@ use std::io::{self, Write};
 ///   u32 uncompressed_size
 ///   u32 stored_size
 ///   u8  chunk[stored_size]     // brotli-compressed concatenation of all strings
+///
+/// Strings are raw bytes (see `bpfs_core::strings`); version 2 archives only
+/// ever contain UTF-8.
 ///   u8  hash[32]               // SHA-256 of everything above
-pub fn write_string_section<W: Write>(writer: &mut W, strings: &[&str]) -> io::Result<()> {
+pub fn write_string_section<W: Write>(writer: &mut W, strings: &[&[u8]]) -> io::Result<()> {
     let count = u32::try_from(strings.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many strings"))?;
 
@@ -22,7 +25,7 @@ pub fn write_string_section<W: Write>(writer: &mut W, strings: &[&str]) -> io::R
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "string heap too large"))?;
         let length = u32::try_from(s.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "string too long"))?;
-        heap.extend_from_slice(s.as_bytes());
+        heap.extend_from_slice(s);
         lookup.push((offset, length));
     }
 
@@ -67,7 +70,7 @@ mod tests {
     #[test]
     fn writes_without_error() {
         let mut buf = Vec::new();
-        write_string_section(&mut buf, &["hello", "world", ""]).unwrap();
+        write_string_section(&mut buf, &[b"hello", b"world", b""]).unwrap();
         assert!(!buf.is_empty());
     }
 

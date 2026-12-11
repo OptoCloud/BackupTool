@@ -2,6 +2,7 @@
 //! blobs, and write one BPFS `Generation` record for them.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -13,8 +14,9 @@ use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
 
-use bpfs_core::constants::{MIN_VERSION, SYMLINKS_SINCE_VERSION, VERSION};
+use bpfs_core::constants::{MIN_VERSION, RAW_NAMES_SINCE_VERSION, SYMLINKS_SINCE_VERSION, VERSION};
 use bpfs_core::progress::{Item, Monitor, NoMonitor, Phase, Progress};
+use bpfs_core::strings::os_to_bytes;
 use bpfs_core::types::enums::{CompressionType, SectionKind};
 use bpfs_core::types::packed::{
     BlobEntry, DirectoryEntry, FileEntry, SymlinkEntry, NO_PARENT, SYMLINK_TARGET_IS_DIR,
@@ -91,6 +93,25 @@ fn extension_of(path: &Path) -> String {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase()
+}
+
+/// Encodes a file name or symlink target for the string table, losslessly.
+/// Version 2 archives can only hold UTF-8, so other names are an error there
+/// rather than being stored wrongly.
+fn encode_name<'a>(name: &'a OsStr, fs_path: &Path, format_version: u16) -> Result<&'a [u8]> {
+    if format_version < RAW_NAMES_SINCE_VERSION && name.to_str().is_none() {
+        anyhow::bail!(
+            "{}: name is not valid UTF-8, which archive format version {format_version} \
+             cannot store. Back up to a new archive instead.",
+            fs_path.display()
+        );
+    }
+    Ok(os_to_bytes(name))
+}
+
+/// The last component of an archive path (empty for the root).
+fn base_name(path: &Path) -> &OsStr {
+    path.file_name().unwrap_or_default()
 }
 
 pub(crate) fn fmt_bytes(n: u64) -> String {
@@ -312,11 +333,11 @@ pub fn pack_directory_with_monitor<W: Write>(
             .and_then(|p| dir_index_of.get(p))
             .copied()
             .unwrap_or(NO_PARENT);
-        let name = d
-            .archive_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
+        let name = encode_name(
+            base_name(&d.archive_path),
+            &d.fs_path,
+            options.format_version,
+        )?;
         dirs.push(DirectoryEntry {
             parent_id,
             name_stridx: interner.intern(name),
@@ -340,11 +361,11 @@ pub fn pack_directory_with_monitor<W: Write>(
                     f.archive_path.display()
                 )
             })?;
-        let name = f
-            .archive_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
+        let name = encode_name(
+            base_name(&f.archive_path),
+            &f.fs_path,
+            options.format_version,
+        )?;
         let blob_idx = *file_to_group
             .get(&fi)
             .expect("every scanned file belongs to a blob group") as u32;
@@ -381,16 +402,16 @@ pub fn pack_directory_with_monitor<W: Write>(
                         l.archive_path.display()
                     )
                 })?;
-            let (Some(name), Some(target)) = (
-                l.archive_path.file_name().and_then(|n| n.to_str()),
-                l.fs_target_path.to_str(),
-            ) else {
-                monitor.log(&format!(
-                    "Warning: skipped symlink {} (name or target is not valid UTF-8)",
-                    l.fs_path.display()
-                ));
-                continue;
-            };
+            let name = encode_name(
+                base_name(&l.archive_path),
+                &l.fs_path,
+                options.format_version,
+            )?;
+            let target = encode_name(
+                l.fs_target_path.as_os_str(),
+                &l.fs_path,
+                options.format_version,
+            )?;
             symlinks.push(SymlinkEntry {
                 dir_idx,
                 name_stridx: interner.intern(name),
@@ -440,7 +461,7 @@ pub fn pack_directory_with_monitor<W: Write>(
         },
     ];
 
-    let strings = interner.as_strs();
+    let strings = interner.as_slices();
     let input = GenerationInput {
         version: options.format_version,
         created_at: now_archive_time(),

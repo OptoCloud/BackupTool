@@ -30,7 +30,10 @@ struct StringSection {
     StringEntry lookup[count];
     u32 uncompressed_size;
     u32 stored_size;
-    u8  chunk[stored_size]; // brotli-compressed UTF-8 heap
+    u8  chunk[stored_size]; // brotli-compressed heap. Version 2: UTF-8 only.
+                            // Version 3: raw name bytes (UTF-8 whenever the name
+                            // is valid Unicode; otherwise the exact bytes on Unix,
+                            // WTF-8 on Windows)
     Sha256 hash;            // SHA-256 of count..chunk (inclusive)
 };
 

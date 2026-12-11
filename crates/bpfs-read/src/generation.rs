@@ -276,7 +276,7 @@ mod tests {
         signing_key: Option<&ed25519_dalek::SigningKey>,
     ) -> std::io::Result<(Vec<u8>, [u8; 32])> {
         let (blobs, blob_hashes, dirs, files) = sample_input();
-        let strings = ["", "a.txt", "link"];
+        let strings: [&[u8]; 3] = [b"", b"a.txt", b"link"];
         let input = GenerationInput {
             version,
             created_at: 42,

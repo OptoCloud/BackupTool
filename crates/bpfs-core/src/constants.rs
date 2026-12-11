@@ -7,6 +7,10 @@ pub const MIN_VERSION: u16 = 2;
 /// First archive version whose generations carry a symlink table.
 pub const SYMLINKS_SINCE_VERSION: u16 = 3;
 
+/// First archive version whose string tables may hold names that are not
+/// valid UTF-8 (see `strings`). Readers of older versions reject them.
+pub const RAW_NAMES_SINCE_VERSION: u16 = 3;
+
 /// Default uncompressed size of one data section block.
 pub const DATA_BLOCK_SIZE: u32 = 64 * 1024 * 1024;
 
