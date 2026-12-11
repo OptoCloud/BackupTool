@@ -1,41 +1,36 @@
 name: Build
 
+# Builds the CLI and GUI for every platform. Pushes to develop produce
+# downloadable workflow artifacts for testing; the Release workflow calls this
+# with a tag and a draft release id to attach the builds to that release.
 on:
   push:
-    branches: [master]
-    tags: ["v*"]
+    branches: [develop]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to build and attach the builds to
+        type: string
+        required: true
+      release_id:
+        description: Id of the draft GitHub release for the tag
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: build-${{ inputs.tag || github.ref }}
+  cancel-in-progress: ${{ !inputs.tag }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  create-release:
-    name: Create draft release
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    outputs:
-      release_id: ${{ steps.release.outputs.id }}
-    steps:
-      - id: release
-        uses: softprops/action-gh-release@v3
-        with:
-          draft: true
-          generate_release_notes: true
-
   cli:
     name: CLI (${{ matrix.target }})
-    needs: create-release
-    if: ${{ !failure() && !cancelled() }}
     permissions:
       contents: write
     strategy:
@@ -53,6 +48,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -81,15 +78,13 @@ jobs:
           name: bpfs-cli-${{ matrix.target }}
           path: ${{ steps.package.outputs.file }}
       - name: Attach to release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: inputs.tag
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.ref_name }}" "${{ steps.package.outputs.file }}" --clobber
+        run: gh release upload "${{ inputs.tag }}" "${{ steps.package.outputs.file }}" --clobber --repo "${{ github.repository }}"
 
   gui:
     name: GUI (${{ matrix.name }})
-    needs: create-release
-    if: ${{ !failure() && !cancelled() }}
     permissions:
       contents: write
     strategy:
@@ -102,6 +97,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - name: Install system dependencies
         if: runner.os == 'Linux'
         run: |
@@ -132,6 +129,6 @@ jobs:
           projectPath: crates/gui/frontend
           tauriScript: pnpm tauri
           args: ${{ matrix.args }}
-          releaseId: ${{ needs.create-release.outputs.release_id }}
+          releaseId: ${{ inputs.release_id }}
           uploadWorkflowArtifacts: true
           workflowArtifactNamePattern: backuptool-${{ matrix.name }}-[bundle]

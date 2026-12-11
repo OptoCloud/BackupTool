@@ -1,0 +1,140 @@
+name: Release
+
+# Run manually on master (Actions → Release → Run workflow → branch: master)
+# after merging develop into master. See RELEASING.md.
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump (auto reads it from the commit prefixes since the last release)
+        type: choice
+        options: [auto, patch, minor, major]
+        default: auto
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Tag and create draft release
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      release_id: ${{ steps.release.outputs.id }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Require a green CI run for this commit
+        run: |
+          result=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
+            --json status,conclusion --jq 'map(select(.status == "completed")) | .[0].conclusion // "missing"')
+          if [[ "$result" != "success" ]]; then
+            echo "::error::CI for $GITHUB_SHA is '$result'. Wait for the CI run on master to pass, then run Release again."
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: git-cliff
+
+      - name: Work out the version
+        id: version
+        run: |
+          if [[ "${{ inputs.bump }}" == auto ]]; then
+            tag=$(git cliff --bumped-version)
+          else
+            tag=$(git cliff --bumped-version --bump "${{ inputs.bump }}")
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::git-cliff produced an unexpected version '$tag'"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null || git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "::error::$tag already exists. If there are no new commits since it, there is nothing to release."
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set version and write changelog
+        run: |
+          scripts/set-version.sh "${{ steps.version.outputs.version }}"
+          git cliff --tag "${{ steps.version.outputs.tag }}" --output CHANGELOG.md
+          git cliff --tag "${{ steps.version.outputs.tag }}" --unreleased --strip all > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit, tag and push
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock crates/gui/frontend/package.json CHANGELOG.md
+          git commit -m "chore(release): $tag"
+          git tag -a "$tag" -m "$tag"
+          # Atomic: either master and the tag both move, or neither does.
+          git push --atomic origin HEAD:refs/heads/master "refs/tags/$tag"
+
+      - name: Create draft release
+        id: release
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "$tag" --notes-file "$RUNNER_TEMP/notes.md"
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.tag_name == \"$tag\") | .id" | head -n1)
+          [[ -n "$id" ]] || { echo "::error::could not find the draft release for $tag"; exit 1; }
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  sync-develop:
+    name: Merge the release back into develop
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: develop
+          fetch-depth: 0
+      - name: Merge master into develop
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin master
+          if git merge-base --is-ancestor origin/master HEAD; then
+            echo "develop already contains master"
+            exit 0
+          fi
+          if ! git merge --no-ff origin/master -m "chore: merge ${{ needs.prepare.outputs.tag }} into develop"; then
+            echo "::error::Merging master into develop conflicts. Merge it by hand: git switch develop && git merge origin/master"
+            exit 1
+          fi
+          git push origin HEAD:refs/heads/develop
+
+  build:
+    name: Build
+    needs: prepare
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      release_id: ${{ needs.prepare.outputs.release_id }}
