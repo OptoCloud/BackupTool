@@ -47,11 +47,18 @@ pnpm tauri build    # produce installers
 ## CLI usage
 
 ```sh
-bpfs-cli pack <SRC> <OUT> [--final-hash] [--compression zstd|brotli|none]
+bpfs-cli pack <SRC> <OUT> [--final-hash] [--compression zstd|brotli|none] [--sign-key <FILE>]
 bpfs-cli ls <ARCHIVE> [--tree]
 bpfs-cli extract <ARCHIVE> <DEST> [--path <PATH>...] [--overwrite]
-bpfs-cli verify <ARCHIVE> [--deep]
+bpfs-cli verify <ARCHIVE> [--deep] [--public-key <KEY>]
+bpfs-cli keygen <OUT>
 ```
+
+### Signing
+
+`bpfs-cli keygen backup.key` writes a private key to `backup.key` (readable only by you on Unix) and its public key to `backup.key.pub`. Both are 64 hex characters.
+
+Pass `--sign-key backup.key` to `pack` to sign each new snapshot. `verify --public-key backup.key.pub` (or the hex key itself) then requires every snapshot in the archive to carry a valid signature from that key, so an unsigned or re-signed snapshot added later fails the check. Without `--public-key`, `verify` only reports how many snapshots are signed.
 
 ## License
 

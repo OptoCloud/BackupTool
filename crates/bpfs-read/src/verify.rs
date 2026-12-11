@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use bpfs_core::errors::{ArchiveError, Result};
 use bpfs_core::progress::{Item, Monitor, Phase, Progress};
 use bpfs_core::signing::verify_integrity_hash;
+use bpfs_core::types::enums::SignatureType;
 use ed25519_dalek::VerifyingKey;
 
 use crate::archive::Archive;
@@ -114,21 +115,34 @@ pub fn verify_blob_hashes<R: Read + Seek>(
     Ok(())
 }
 
-/// Verifies every signed generation's signature against `key`. Unsigned
-/// generations (`signature_type == 0`) are skipped.
+/// Verifies that *every* generation is signed by `key`. An unsigned
+/// generation is an error: otherwise anyone could append an unsigned
+/// snapshot to a signed archive and still pass.
+///
+/// This checks the signatures over the stored integrity hashes; run
+/// [`verify_integrity`] as well to check those hashes match the data.
 pub fn verify_signatures<R>(archive: &Archive<R>, key: &VerifyingKey) -> Result<()> {
-    for gen in &archive.generations {
-        match gen.signature_type {
-            0 => continue,
-            1 => {
+    for (idx, gen) in archive.generations.iter().enumerate() {
+        match SignatureType::try_from(gen.signature_type) {
+            Ok(SignatureType::None) => return Err(ArchiveError::Unsigned(idx + 1)),
+            Ok(SignatureType::Ed25519) => {
                 if !verify_integrity_hash(key, &gen.integrity_hash, &gen.signature) {
-                    return Err(ArchiveError::InvalidSignature);
+                    return Err(ArchiveError::InvalidSignature(idx + 1));
                 }
             }
-            other => return Err(ArchiveError::UnsupportedSignature(other)),
+            Err(other) => return Err(ArchiveError::UnsupportedSignature(other)),
         }
     }
     Ok(())
+}
+
+/// How many generations carry a signature of any kind (not checked).
+pub fn signed_generation_count<R>(archive: &Archive<R>) -> usize {
+    archive
+        .generations
+        .iter()
+        .filter(|g| g.signature_type != SignatureType::None as u32)
+        .count()
 }
 
 /// Runs every available check: on-disk integrity, per-blob content hashes,
@@ -234,14 +248,53 @@ mod tests {
         let key = SigningKey::generate(&mut rand::rng());
         let other = SigningKey::generate(&mut rand::rng());
         let archive = read_archive(Cursor::new(pack(dir.path(), Some(&key)))).unwrap();
-        assert!(verify_signatures(&archive, &other.verifying_key()).is_err());
+        assert!(matches!(
+            verify_signatures(&archive, &other.verifying_key()),
+            Err(ArchiveError::InvalidSignature(1))
+        ));
     }
 
     #[test]
-    fn unsigned_archive_skips_signature_check() {
+    fn unsigned_archive_fails_when_a_key_is_given() {
         let dir = sample_dir();
         let key = SigningKey::generate(&mut rand::rng());
         let archive = read_archive(Cursor::new(pack(dir.path(), None))).unwrap();
-        assert!(verify_signatures(&archive, &key.verifying_key()).is_ok());
+        assert!(matches!(
+            verify_signatures(&archive, &key.verifying_key()),
+            Err(ArchiveError::Unsigned(1))
+        ));
+        assert_eq!(signed_generation_count(&archive), 0);
+    }
+
+    #[test]
+    fn unsigned_snapshot_appended_to_signed_archive_fails() {
+        let dir = sample_dir();
+        let key = SigningKey::generate(&mut rand::rng());
+        let mut buf = pack(dir.path(), Some(&key));
+        let first = read_archive(Cursor::new(buf.clone())).unwrap();
+        pack_directory(
+            &mut buf,
+            dir.path(),
+            false,
+            PackOptions {
+                format_version: bpfs_core::constants::VERSION,
+                generation_idx: 1,
+                previous_integrity_hash: first.latest().integrity_hash,
+                policy: &POLICY,
+                compression: CompressionType::Zstd,
+                block_size: DATA_BLOCK_SIZE,
+                signing_key: None,
+                existing_blobs: &NoExistingBlobs,
+            },
+        )
+        .unwrap();
+
+        let archive = read_archive(Cursor::new(buf)).unwrap();
+        verify_integrity(&archive, &NoMonitor).unwrap();
+        assert_eq!(signed_generation_count(&archive), 1);
+        assert!(matches!(
+            verify_signatures(&archive, &key.verifying_key()),
+            Err(ArchiveError::Unsigned(2))
+        ));
     }
 }

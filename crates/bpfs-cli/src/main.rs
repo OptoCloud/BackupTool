@@ -30,6 +30,7 @@ impl From<Codec> for CompressionType {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Back up SRC into the archive OUT (appends a snapshot if OUT exists)
     Pack {
         src: String,
         out: String,
@@ -38,7 +39,12 @@ enum Command {
         /// Compression for compressible files
         #[arg(long, value_enum, default_value_t = Codec::Zstd)]
         compression: Codec,
+        /// Sign the new snapshot with this private key file (see `keygen`)
+        #[arg(long, value_name = "FILE")]
+        sign_key: Option<String>,
     },
+    /// Create a signing key pair: OUT (private) and OUT.pub (public)
+    Keygen { out: String },
     Ls {
         archive: String,
         #[arg(long)]
@@ -56,6 +62,10 @@ enum Command {
         archive: String,
         #[arg(long)]
         deep: bool,
+        /// Require every snapshot to be signed by this public key (a .pub
+        /// file or the key in hex)
+        #[arg(long, value_name = "KEY")]
+        public_key: Option<String>,
     },
 }
 
@@ -67,7 +77,15 @@ fn main() -> Result<()> {
             out,
             final_hash,
             compression,
-        } => cmd::pack::run(&src, &out, final_hash, compression.into()),
+            sign_key,
+        } => cmd::pack::run(
+            &src,
+            &out,
+            final_hash,
+            compression.into(),
+            sign_key.as_deref(),
+        ),
+        Command::Keygen { out } => cmd::keys::keygen(&out),
         Command::Ls { archive, tree } => cmd::ls::run(&archive, tree),
         Command::Extract {
             archive,
@@ -75,6 +93,10 @@ fn main() -> Result<()> {
             path,
             overwrite,
         } => cmd::extract::run(&archive, &dest, &path, overwrite),
-        Command::Verify { archive, deep } => cmd::verify::run(&archive, deep),
+        Command::Verify {
+            archive,
+            deep,
+            public_key,
+        } => cmd::verify::run(&archive, deep, public_key.as_deref()),
     }
 }

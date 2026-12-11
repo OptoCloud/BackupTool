@@ -355,6 +355,7 @@ dependencies = [
  "bpfs-pack",
  "bpfs-read",
  "clap",
+ "ed25519-dalek",
 ]
 
 [[package]]

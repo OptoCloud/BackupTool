@@ -18,8 +18,14 @@ pub enum ArchiveError {
     UnsupportedCompression(u8),
     #[error("Unsupported signature type: {0}")]
     UnsupportedSignature(u32),
-    #[error("Signature verification failed")]
-    InvalidSignature,
+    /// The 1-based snapshot number whose signature does not verify.
+    #[error("snapshot #{0} has an invalid signature (wrong key, or it was modified)")]
+    InvalidSignature(usize),
+    /// The 1-based snapshot number that has no signature.
+    #[error("snapshot #{0} is not signed")]
+    Unsigned(usize),
+    #[error("invalid key: {0}")]
+    InvalidKey(String),
     #[error("Index out of bounds: {0}")]
     IndexOutOfBounds(&'static str),
     #[error("Operation cancelled")]
