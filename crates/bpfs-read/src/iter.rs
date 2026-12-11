@@ -427,6 +427,7 @@ mod tests {
         assert!(current_files(archive.latest()).unwrap().is_empty());
     }
 
+    #[cfg(unix)] // only the symlink tests use it
     fn extract_all(
         archive: &Archive<Cursor<Vec<u8>>>,
         dest: &Path,
