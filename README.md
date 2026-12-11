@@ -68,6 +68,10 @@ bpfs-cli keygen <OUT>
 
 Pass `--sign-key backup.key` to `pack` to sign each new snapshot. `verify --public-key backup.key.pub` (or the hex key itself) then requires every snapshot in the archive to carry a valid signature from that key, so an unsigned or re-signed snapshot added later fails the check. Without `--public-key`, `verify` only reports how many snapshots are signed.
 
+## Contributing and releases
+
+Work happens on the `develop` branch; `master` only holds released code. Commits need a Conventional Commits prefix (`feat:`, `fix:`, ...). See [RELEASING.md](RELEASING.md) for the branch model, commit conventions and how a release is made.
+
 ## License
 
 Licensed under the [GNU General Public License v3.0 or later](LICENSE).
