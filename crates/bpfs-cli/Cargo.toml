@@ -12,3 +12,5 @@ bpfs-read = { path = "../bpfs-read" }
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = "3"
 anyhow = "1"
+[dev-dependencies]
+tempfile = "3"
