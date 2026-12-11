@@ -49,11 +49,14 @@ pnpm tauri build    # produce installers
 ```sh
 bpfs-cli pack <SRC> <OUT> [--final-hash] [--compression zstd|brotli|none] [--sign-key <FILE>]
              [--exclude <PATTERN>...] [--exclude-from <FILE>...]
-bpfs-cli ls <ARCHIVE> [--tree]
-bpfs-cli extract <ARCHIVE> <DEST> [--path <PATH>...] [--overwrite]
+bpfs-cli snapshots <ARCHIVE>
+bpfs-cli ls <ARCHIVE> [--tree] [--snapshot <N>]
+bpfs-cli extract <ARCHIVE> <DEST> [--snapshot <N>] [--path <PATH>...] [--overwrite]
 bpfs-cli verify <ARCHIVE> [--deep] [--public-key <KEY>]
 bpfs-cli keygen <OUT>
 ```
+
+`snapshots` lists every snapshot with its date, file count, size and how much new data it added. `ls` and `extract` use the latest snapshot unless `--snapshot` picks another (numbered from 1). In the GUI, Browse and Restore have the same snapshot picker.
 
 ### Excluding files
 

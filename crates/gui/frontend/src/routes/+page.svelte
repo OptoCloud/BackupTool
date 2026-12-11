@@ -16,6 +16,14 @@
   /** `link_target` is set for symlinks. */
   type FileEntry = { path: string; size: number; link_target: string | null };
   type VerifyResult = { generations: number; ok: boolean; message: string };
+  type Snapshot = {
+    number: number;
+    created_ms: number;
+    file_count: number;
+    total_bytes: number;
+    new_bytes: number;
+    signed: boolean;
+  };
   type View = "backup" | "browse" | "restore";
   type Toast = { id: number; kind: "success" | "error"; text: string };
   type PathAction = { label: string; onclick: () => void };
@@ -24,7 +32,7 @@
   const views: { id: View; label: string; icon: IconName; hint: string; task: TaskKind }[] = [
     { id: "backup", label: "Back up", icon: "backup", hint: "Save a folder as a new snapshot", task: "backup" },
     { id: "browse", label: "Browse", icon: "browse", hint: "Inspect and verify an archive", task: "verify" },
-    { id: "restore", label: "Restore", icon: "restore", hint: "Extract the latest snapshot", task: "restore" },
+    { id: "restore", label: "Restore", icon: "restore", hint: "Extract a snapshot", task: "restore" },
   ];
 
   const codecs: { id: Codec; label: string; hint: string }[] = [
@@ -43,6 +51,10 @@
   let codec = $state<Codec>("zstd");
   /** Gitignore-style exclude patterns, one per line. */
   let excludeText = $state("");
+  /** Snapshots of the open archive, oldest first. */
+  let snapshots = $state<Snapshot[] | null>(null);
+  /** Chosen snapshot number for browse/restore; null means the latest. */
+  let snapshot = $state<number | null>(null);
   let overwrite = $state(false);
   let deepVerify = $state(false);
 
@@ -87,7 +99,37 @@
     verifyResult = null;
     packResult = null;
     restoreCount = null;
+    snapshots = null;
+    snapshot = null;
+    if (!isNew) loadSnapshots();
     if (view === "browse" && !isNew) loadFiles();
+  }
+
+  async function loadSnapshots() {
+    try {
+      snapshots = await invoke<Snapshot[]>("list_snapshots", { path: archivePath });
+    } catch {
+      snapshots = null; // loadFiles reports open errors
+    }
+  }
+
+  function snapshotLabel(s: Snapshot, latest: boolean): string {
+    const date = new Date(s.created_ms);
+    const when = date.toLocaleString(undefined, {
+      year: date.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    return `#${s.number} · ${when}${latest ? " · latest" : ""}`;
+  }
+
+  function selectSnapshot(value: string) {
+    snapshot = value === "" ? null : Number(value);
+    files = null;
+    restoreCount = null;
+    if (view === "browse") loadFiles();
   }
 
   async function openArchive() {
@@ -128,13 +170,15 @@
     archiveIsNew = false;
     files = null;
     verifyResult = null;
+    snapshot = null;
+    loadSnapshots();
     toast("success", `Snapshot #${summary.generation_idx + 1} saved`);
   }
 
   async function loadFiles() {
     loadingFiles = true;
     try {
-      files = await invoke<FileEntry[]>("list_archive", { path: archivePath });
+      files = await invoke<FileEntry[]>("list_archive", { path: archivePath, snapshot });
     } catch (e) {
       files = null;
       toast("error", `Could not open archive: ${e}`);
@@ -158,6 +202,7 @@
     const count = await task.run<number>("restore", "extract_archive", {
       path: archivePath,
       dest: destDir,
+      snapshot,
       overwrite,
     });
     if (count === undefined) {
@@ -177,6 +222,24 @@
     }
   }
 </script>
+
+{#snippet snapshotSelect()}
+  <select
+    class="snapshot-select"
+    aria-label="Snapshot"
+    disabled={busy || !snapshots}
+    value={snapshot === null ? "" : String(snapshot)}
+    onchange={(e) => selectSnapshot(e.currentTarget.value)}
+  >
+    {#if snapshots}
+      {#each [...snapshots].reverse() as s, i (s.number)}
+        <option value={i === 0 ? "" : String(s.number)}>{snapshotLabel(s, i === 0)}</option>
+      {/each}
+    {:else}
+      <option value="">Latest snapshot</option>
+    {/if}
+  </select>
+{/snippet}
 
 {#snippet pathField(label: string, value: string, placeholder: string, icon: IconName, actions: PathAction[])}
   <div class="field">
@@ -385,6 +448,7 @@
             <div class="col">
               <section class="card files">
                 <div class="files-toolbar">
+                  {@render snapshotSelect()}
                   <div class="search">
                     <Icon name="search" size={16} />
                     <input type="search" placeholder="Filter files" bind:value={query} />
@@ -491,6 +555,12 @@
               {@render pathField("Destination", destDir, "Choose where to restore files", "folder", [
                 { label: destDir ? "Change" : "Choose", onclick: () => pickFolder("dest") },
               ])}
+              {#if archivePath && !archiveIsNew}
+                <div class="field">
+                  <span class="field-label">Snapshot</span>
+                  {@render snapshotSelect()}
+                </div>
+              {/if}
               <div class="divider"></div>
               {@render toggle(
                 "Overwrite existing files",
@@ -507,7 +577,8 @@
                   {#if task.running && task.kind === "restore"}
                     <span class="spinner"></span> Restoring…
                   {:else}
-                    <Icon name="restore" size={16} /> Restore latest snapshot
+                    <Icon name="restore" size={16} />
+                    {snapshot === null ? "Restore latest snapshot" : `Restore snapshot #${snapshot}`}
                   {/if}
                 </button>
               </div>
@@ -765,6 +836,25 @@
     margin: 6px 0 0;
     color: var(--text-2);
     font-size: 13px;
+  }
+
+  .snapshot-select {
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 220px;
+    height: 32px;
+    padding: 0 8px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface-2);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+  }
+
+  .field .snapshot-select {
+    width: 100%;
+    max-width: none;
   }
 
   .exclude {
@@ -1200,7 +1290,7 @@
     flex: 1;
     align-items: center;
     gap: 8px;
-    min-width: 0;
+    min-width: 120px;
     height: 32px;
     padding: 0 10px;
     border: 1px solid var(--border);

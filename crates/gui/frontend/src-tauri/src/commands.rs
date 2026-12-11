@@ -411,11 +411,48 @@ pub struct FileEntryDto {
     pub link_target: Option<String>,
 }
 
+#[derive(Serialize)]
+pub struct SnapshotDto {
+    /// 1-based.
+    pub number: usize,
+    /// Milliseconds since the UNIX epoch.
+    pub created_ms: u64,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub new_bytes: u64,
+    pub signed: bool,
+}
+
 #[tauri::command]
-pub async fn list_archive(path: String) -> Result<Vec<FileEntryDto>, String> {
+pub async fn list_snapshots(path: String) -> Result<Vec<SnapshotDto>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let archive = open_archive(&path, &bpfs_core::progress::NoMonitor)?;
-        let gen = archive.latest();
+        Ok(archive
+            .snapshots()
+            .into_iter()
+            .map(|s| SnapshotDto {
+                number: s.number,
+                created_ms: s.created_at / 10_000,
+                file_count: s.file_count,
+                total_bytes: s.total_bytes,
+                new_bytes: s.new_bytes,
+                signed: s.signed,
+            })
+            .collect())
+    })
+    .await
+    .map_err(map_err)?
+}
+
+/// Lists the files of snapshot `snapshot` (1-based), or the latest.
+#[tauri::command]
+pub async fn list_archive(
+    path: String,
+    snapshot: Option<usize>,
+) -> Result<Vec<FileEntryDto>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let archive = open_archive(&path, &bpfs_core::progress::NoMonitor)?;
+        let gen = archive.snapshot(snapshot).map_err(map_err)?;
         let resolved = current_files(gen).map_err(map_err)?;
         let mut out: Vec<FileEntryDto> = resolved
             .iter()
@@ -446,14 +483,16 @@ pub async fn list_archive(path: String) -> Result<Vec<FileEntryDto>, String> {
 pub async fn extract_archive(
     path: String,
     dest: String,
+    snapshot: Option<usize>,
     overwrite: bool,
     on_event: Channel<TaskEvent>,
     state: State<'_, TaskState>,
 ) -> Result<usize, String> {
     run_task(&state, on_event, move |monitor| {
-        monitor.log(&format!("Restoring latest snapshot of {path} to {dest}"));
+        let which = snapshot.map_or("latest snapshot".to_string(), |n| format!("snapshot #{n}"));
+        monitor.log(&format!("Restoring {which} of {path} to {dest}"));
         let archive = open_archive(&path, monitor)?;
-        let gen = archive.latest();
+        let gen = archive.snapshot(snapshot).map_err(map_err)?;
         let files = current_files(gen).map_err(map_err)?;
         let symlinks = current_symlinks(gen).map_err(map_err)?;
         let summary = extract_files(

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use bpfs_core::constants::{MAGIC, MIN_VERSION, VERSION};
 use bpfs_core::errors::{ArchiveError, Result};
 use bpfs_core::progress::{Monitor, NoMonitor, Phase, Progress};
+use bpfs_core::types::enums::SignatureType;
 use bpfs_core::types::packed::BlobEntry;
 
 use crate::decode::data::read_block;
@@ -100,11 +101,67 @@ pub fn read_archive_with_monitor<R: Read + Seek>(
     })
 }
 
+/// Summary of one snapshot (generation), for listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotInfo {
+    /// 1-based, as shown to users ("snapshot #1").
+    pub number: usize,
+    /// 100-nanosecond intervals since the UNIX epoch.
+    pub created_at: u64,
+    pub file_count: usize,
+    pub dir_count: usize,
+    pub symlink_count: usize,
+    /// Total size of the snapshot's files, as restored.
+    pub total_bytes: u64,
+    /// Bytes of file data first stored by this snapshot.
+    pub new_bytes: u64,
+    /// Carries a signature (not checked; see `verify::verify_signatures`).
+    pub signed: bool,
+}
+
 impl<R> Archive<R> {
     pub fn latest(&self) -> &Generation {
         self.generations
             .last()
             .expect("archives always have at least one generation")
+    }
+
+    /// Snapshot `number` (1-based), or the latest one for `None`.
+    pub fn snapshot(&self, number: Option<usize>) -> Result<&Generation> {
+        match number {
+            None => Ok(self.latest()),
+            Some(n) => n
+                .checked_sub(1)
+                .and_then(|i| self.generations.get(i))
+                .ok_or_else(|| {
+                    ArchiveError::Format(format!(
+                        "no snapshot #{n}: the archive has {} (numbered from 1)",
+                        self.generations.len()
+                    ))
+                }),
+        }
+    }
+
+    pub fn snapshots(&self) -> Vec<SnapshotInfo> {
+        self.generations
+            .iter()
+            .enumerate()
+            .map(|(i, g)| SnapshotInfo {
+                number: i + 1,
+                created_at: g.created_at,
+                file_count: g.files.len(),
+                dir_count: g.dirs.len(),
+                symlink_count: g.symlinks.len(),
+                total_bytes: g
+                    .files
+                    .iter()
+                    .filter_map(|f| g.blobs.get(f.blob_idx as usize))
+                    .map(|b| b.raw_size)
+                    .sum(),
+                new_bytes: g.owned_blob_bytes(),
+                signed: g.signature_type != SignatureType::None as u32,
+            })
+            .collect()
     }
 }
 
@@ -402,5 +459,41 @@ mod tests {
         let blob = &archive.generations[1].blobs[0];
         assert_eq!(blob.generation_idx, 0); // still points back at generation 0
         assert_eq!(archive.read_blob(blob).unwrap(), b"shared content");
+    }
+
+    #[test]
+    fn snapshots_are_numbered_from_one() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), b"first").unwrap();
+        let mut buf = Vec::new();
+        let s0 = pack_directory(&mut buf, dir.path(), true, options()).unwrap();
+        fs::write(dir.path().join("b.txt"), b"second!").unwrap();
+        let opts = PackOptions {
+            generation_idx: 1,
+            previous_integrity_hash: s0.integrity_hash,
+            ..options()
+        };
+        pack_directory(&mut buf, dir.path(), false, opts).unwrap();
+        let archive = read_archive(Cursor::new(buf)).unwrap();
+
+        assert_eq!(archive.snapshot(Some(1)).unwrap().files.len(), 1);
+        assert_eq!(archive.snapshot(Some(2)).unwrap().files.len(), 2);
+        assert_eq!(archive.snapshot(None).unwrap().files.len(), 2);
+        assert!(archive.snapshot(Some(0)).is_err());
+        assert!(archive.snapshot(Some(3)).is_err());
+
+        let info = archive.snapshots();
+        assert_eq!(info.len(), 2);
+        assert_eq!(
+            (info[0].number, info[0].file_count, info[0].total_bytes),
+            (1, 1, 5)
+        );
+        assert_eq!(
+            (info[1].number, info[1].file_count, info[1].total_bytes),
+            (2, 2, 12)
+        );
+        // Without a dedup lookup both snapshots store their own copies.
+        assert_eq!(info[1].new_bytes, 12);
+        assert!(!info[0].signed);
     }
 }

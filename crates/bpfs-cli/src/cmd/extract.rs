@@ -8,12 +8,18 @@ use bpfs_read::read_archive_with_monitor;
 
 use super::progress::StderrMonitor;
 
-pub fn run(archive: &str, dest: &str, paths: &[String], overwrite: bool) -> Result<()> {
+pub fn run(
+    archive: &str,
+    dest: &str,
+    snapshot: Option<usize>,
+    paths: &[String],
+    overwrite: bool,
+) -> Result<()> {
     let monitor = StderrMonitor::new();
     let file = File::open(Path::new(archive)).with_context(|| format!("opening {archive}"))?;
     let archive_data = read_archive_with_monitor(BufReader::new(file), &monitor)
         .context("failed to read archive")?;
-    let gen = archive_data.latest();
+    let gen = archive_data.snapshot(snapshot)?;
     let mut resolved = current_files(gen).context("failed to resolve file tree")?;
     let mut symlinks = current_symlinks(gen).context("failed to resolve symlinks")?;
 

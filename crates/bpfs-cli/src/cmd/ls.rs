@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use bpfs_read::iter::{current_files, current_symlinks};
 use bpfs_read::read_archive;
 
-pub fn run(archive: &str, tree: bool) -> Result<()> {
+pub fn run(archive: &str, tree: bool, snapshot: Option<usize>) -> Result<()> {
     let file = File::open(Path::new(archive)).with_context(|| format!("opening {archive}"))?;
     let archive_data = read_archive(BufReader::new(file)).context("failed to read archive")?;
-    let gen = archive_data.latest();
+    let gen = archive_data.snapshot(snapshot)?;
 
     // (path, symlink target)
     let mut entries: Vec<(PathBuf, Option<PathBuf>)> = current_files(gen)

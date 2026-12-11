@@ -43,6 +43,7 @@ pub fn run() {
             pick_folder,
             pick_archive_file,
             commands::pack_archive,
+            commands::list_snapshots,
             commands::list_archive,
             commands::extract_archive,
             commands::verify_archive,

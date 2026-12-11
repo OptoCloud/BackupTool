@@ -53,14 +53,24 @@ enum Command {
     },
     /// Create a signing key pair: OUT (private) and OUT.pub (public)
     Keygen { out: String },
+    /// List the archive's snapshots, oldest first
+    Snapshots { archive: String },
+    /// List the files of a snapshot (the latest by default)
     Ls {
         archive: String,
         #[arg(long)]
         tree: bool,
+        /// Snapshot number, from 1 (see `snapshots`)
+        #[arg(long, value_name = "N")]
+        snapshot: Option<usize>,
     },
+    /// Restore a snapshot (the latest by default) into DEST
     Extract {
         archive: String,
         dest: String,
+        /// Snapshot number, from 1 (see `snapshots`)
+        #[arg(long, value_name = "N")]
+        snapshot: Option<usize>,
         #[arg(long, value_name="PATH", num_args=1..)]
         path: Vec<String>,
         #[arg(long)]
@@ -98,13 +108,19 @@ fn main() -> Result<()> {
             &exclude_from,
         ),
         Command::Keygen { out } => cmd::keys::keygen(&out),
-        Command::Ls { archive, tree } => cmd::ls::run(&archive, tree),
+        Command::Snapshots { archive } => cmd::snapshots::run(&archive),
+        Command::Ls {
+            archive,
+            tree,
+            snapshot,
+        } => cmd::ls::run(&archive, tree, snapshot),
         Command::Extract {
             archive,
             dest,
+            snapshot,
             path,
             overwrite,
-        } => cmd::extract::run(&archive, &dest, &path, overwrite),
+        } => cmd::extract::run(&archive, &dest, snapshot, &path, overwrite),
         Command::Verify {
             archive,
             deep,
