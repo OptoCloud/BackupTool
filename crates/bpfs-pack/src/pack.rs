@@ -509,6 +509,7 @@ pub fn pack_directory_with_monitor<W: Write>(
         state.packed.fetch_add(n, Ordering::Relaxed);
         state.report(monitor);
     })?;
+    state.report_final(monitor);
 
     monitor.log(&format!(
         "Wrote snapshot #{}: {} on disk for {} of new data",
@@ -541,17 +542,28 @@ struct PackState {
 }
 
 impl PackState {
+    /// Reports progress, skipping rather than blocking if another thread is
+    /// reporting. Call [`Self::report_final`] at the end, since the last of
+    /// these reports may be skipped.
     fn report(&self, monitor: &dyn Monitor) {
-        // Skip rather than block if another thread is reporting.
-        let Ok(path) = self.item_path.try_lock() else {
-            return;
-        };
+        if let Ok(path) = self.item_path.try_lock() {
+            self.emit(&path, monitor);
+        }
+    }
+
+    /// Reports progress unconditionally, waiting for any other reporter.
+    fn report_final(&self, monitor: &dyn Monitor) {
+        let path = self.item_path.lock().unwrap();
+        self.emit(&path, monitor);
+    }
+
+    fn emit(&self, path: &Path, monitor: &dyn Monitor) {
         monitor.progress(Progress {
             phase: Phase::Packing,
             done: self.packed.load(Ordering::Relaxed),
             total: self.total,
             item: (!path.as_os_str().is_empty()).then(|| Item {
-                path: &path,
+                path,
                 done: self.item_done.load(Ordering::Relaxed),
                 total: self.item_total.load(Ordering::Relaxed),
             }),
