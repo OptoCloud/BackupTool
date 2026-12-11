@@ -1,5 +1,7 @@
 use filetime::FileTime;
 use std::fs::Metadata;
+use std::io;
+use std::time::SystemTime;
 
 #[derive(Clone, Copy, Debug)]
 pub struct FileTimes {
@@ -19,6 +21,12 @@ fn to_archive_time(ft: FileTime) -> i64 {
     (secs * 10_000_000) + ((nsec / 100) as i64)
 }
 
+/// Convert a `Metadata` timestamp result to archive time, or `None` if the
+/// platform or filesystem does not provide it.
+fn system_time_to_archive(t: io::Result<SystemTime>) -> Option<i64> {
+    t.ok().map(|t| to_archive_time(FileTime::from(t)))
+}
+
 impl FileTimes {
     pub fn merge_max(&mut self, other: &FileTimes) {
         self.created = self.created.max(other.created);
@@ -27,11 +35,9 @@ impl FileTimes {
     }
 
     pub fn from_metadata(meta: &Metadata) -> Self {
-        let accessed = to_archive_time(FileTime::from_last_access_time(meta));
-        let modified = to_archive_time(FileTime::from_last_modification_time(meta));
-        let created = FileTime::from_creation_time(meta)
-            .map(to_archive_time)
-            .unwrap_or(modified);
+        let modified = system_time_to_archive(meta.modified()).unwrap_or(0);
+        let accessed = system_time_to_archive(meta.accessed()).unwrap_or(modified);
+        let created = system_time_to_archive(meta.created()).unwrap_or(modified);
 
         Self {
             created,
@@ -155,12 +161,12 @@ mod tests {
         File::create(&path).unwrap();
         let meta = fs::metadata(&path).unwrap();
 
-        let modified = super::to_archive_time(FileTime::from_last_modification_time(&meta));
+        let modified = super::system_time_to_archive(meta.modified()).unwrap();
 
         let ft = FileTimes::from_metadata(&meta);
 
         // On platforms without creation time, created == modified
-        if FileTime::from_creation_time(&meta).is_none() {
+        if meta.created().is_err() {
             assert_eq!(ft.created, modified);
         }
     }
