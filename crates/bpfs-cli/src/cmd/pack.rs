@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -11,6 +11,7 @@ use bpfs_pack::pack::{
     pack_into_file, ExistingBlob, ExistingBlobLookup, NoExistingBlobs, PackOptions,
 };
 use bpfs_pack::policy::compression::DefaultCompressionPolicy;
+use bpfs_pack::scan::exclude::ExcludeRules;
 use bpfs_read::read_archive_with_monitor;
 
 use super::keys::load_signing_key;
@@ -59,10 +60,13 @@ pub fn run(
     final_hash: bool,
     compression: CompressionType,
     sign_key: Option<&str>,
+    exclude: &[String],
+    exclude_from: &[PathBuf],
 ) -> Result<()> {
     let src_path = Path::new(src);
     let out_path = Path::new(out);
     let signing_key = sign_key.map(load_signing_key).transpose()?;
+    let excludes = ExcludeRules::new(exclude, exclude_from)?;
     let monitor = StderrMonitor::new();
 
     let policy = DefaultCompressionPolicy {
@@ -116,6 +120,7 @@ pub fn run(
             block_size: DATA_BLOCK_SIZE,
             signing_key: signing_key.as_ref(),
             existing_blobs: existing_blobs.as_ref(),
+            exclude: Some(&excludes),
         },
         &monitor,
     )

@@ -1,3 +1,4 @@
+use crate::scan::exclude::ExcludeRules;
 use crate::scan::types::{DirectoryEntry, FileEntry, SymlinkEntry};
 use bpfs_core::filetimes::FileTimes;
 use std::{collections::HashSet, fs::Metadata, io, path::PathBuf};
@@ -7,6 +8,10 @@ pub struct FileCollector {
     pub directories: Vec<DirectoryEntry>,
     pub files: Vec<FileEntry>,
     pub symlinks: Vec<SymlinkEntry>,
+    /// How many entries were skipped by the exclude rules (an excluded
+    /// directory counts once; its contents are never visited).
+    pub excluded: usize,
+    excludes: ExcludeRules,
     entries: HashSet<PathBuf>,
 }
 
@@ -22,8 +27,15 @@ impl FileCollector {
             directories: Vec::new(),
             files: Vec::new(),
             symlinks: Vec::new(),
+            excluded: 0,
+            excludes: ExcludeRules::default(),
             entries: HashSet::new(),
         }
+    }
+
+    /// Skip entries matching `rules` in subsequent `add_path` calls.
+    pub fn set_excludes(&mut self, rules: ExcludeRules) {
+        self.excludes = rules;
     }
 
     /// Returns an iterator which, *each time it finishes
@@ -233,9 +245,16 @@ impl<'a> Iterator for FileCollectorIter<'a> {
                             match entry {
                                 Err(e) => return Some(Err(e)),
                                 Ok(de) => {
+                                    let child = archive_path.join(de.file_name());
+                                    // Symlinks count as files, as in git.
+                                    let is_dir = de.file_type().is_ok_and(|t| t.is_dir());
+                                    if self.collector.excludes.is_excluded(&child, is_dir) {
+                                        self.collector.excluded += 1;
+                                        continue;
+                                    }
                                     self.tasks.push(Task::Entry {
                                         fs_path: de.path(),
-                                        archive_path: archive_path.join(de.file_name()),
+                                        archive_path: child,
                                         symlink_depth,
                                         dereference_symlinks,
                                     });
@@ -399,5 +418,26 @@ mod tests {
                 ("to_file", "a.txt", false),
             ]
         );
+    }
+
+    #[test]
+    fn excluded_entries_are_skipped_without_descending() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("node_modules/pkg")).unwrap();
+        fs::write(dir.path().join("node_modules/pkg/i.js"), b"x").unwrap();
+        fs::write(dir.path().join("a.log"), b"x").unwrap();
+        fs::write(dir.path().join("keep.txt"), b"x").unwrap();
+
+        let mut collector = FileCollector::new();
+        collector.set_excludes(
+            ExcludeRules::new(&["node_modules/".into(), "*.log".into()], &[]).unwrap(),
+        );
+        for r in collector.add_path(dir.path().to_path_buf(), PathBuf::new(), false) {
+            r.unwrap();
+        }
+        assert_eq!(collector.files.len(), 1);
+        assert_eq!(collector.files[0].archive_path, PathBuf::from("keep.txt"));
+        assert_eq!(collector.directories.len(), 1); // just the root
+        assert_eq!(collector.excluded, 2);
     }
 }

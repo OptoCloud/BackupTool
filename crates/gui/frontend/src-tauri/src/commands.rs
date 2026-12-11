@@ -17,6 +17,7 @@ use bpfs_pack::pack::{
     pack_into_file, ExistingBlob, ExistingBlobLookup, NoExistingBlobs, PackOptions,
 };
 use bpfs_pack::policy::compression::DefaultCompressionPolicy;
+use bpfs_pack::scan::exclude::ExcludeRules;
 use bpfs_read::iter::{current_files, current_symlinks, extract_files};
 use bpfs_read::verify::{verify_blob_hashes, verify_integrity};
 use bpfs_read::{read_archive_with_monitor, Archive};
@@ -299,6 +300,7 @@ pub async fn pack_archive(
     src: String,
     out: String,
     compression: String,
+    exclude: Vec<String>,
     on_event: Channel<TaskEvent>,
     state: State<'_, TaskState>,
 ) -> Result<PackSummaryDto, String> {
@@ -308,8 +310,9 @@ pub async fn pack_archive(
         "none" => CompressionType::None,
         other => return Err(format!("unknown compression {other}")),
     };
+    let excludes = ExcludeRules::new(&exclude, &[]).map_err(|e| format!("{e:#}"))?;
     run_task(&state, on_event, move |monitor| {
-        pack(&src, &out, compression, monitor)
+        pack(&src, &out, compression, &excludes, monitor)
     })
     .await
 }
@@ -318,6 +321,7 @@ fn pack(
     src: &str,
     out: &str,
     compression: CompressionType,
+    excludes: &ExcludeRules,
     monitor: &ChannelMonitor,
 ) -> Result<PackSummaryDto, String> {
     let out_path = Path::new(out);
@@ -379,6 +383,7 @@ fn pack(
             block_size: DATA_BLOCK_SIZE,
             signing_key: None,
             existing_blobs: existing_blobs.as_ref(),
+            exclude: Some(excludes),
         },
         monitor,
     )

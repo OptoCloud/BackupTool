@@ -41,6 +41,8 @@
   let srcDir = $state("");
   let destDir = $state("");
   let codec = $state<Codec>("zstd");
+  /** Gitignore-style exclude patterns, one per line. */
+  let excludeText = $state("");
   let overwrite = $state(false);
   let deepVerify = $state(false);
 
@@ -116,6 +118,7 @@
       src: srcDir,
       out: archivePath,
       compression: codec,
+      exclude: excludeText.split("\n"),
     });
     if (!summary) {
       if (task.status === "failed") toast("error", "Backup failed. See the log for details.");
@@ -311,6 +314,22 @@
                 {/each}
               </div>
               <p class="note">Photos, videos and archives are always stored as-is.</p>
+
+              <div class="divider"></div>
+
+              <label class="field-label" for="exclude">Exclude</label>
+              <textarea
+                id="exclude"
+                class="exclude"
+                rows="3"
+                spellcheck="false"
+                placeholder={"node_modules/\n*.tmp\n/build"}
+                disabled={busy}
+                bind:value={excludeText}
+              ></textarea>
+              <p class="note">
+                One pattern per line, in .gitignore style, relative to the source folder. An archive stored inside the source folder is always left out.
+              </p>
 
               <div class="card-footer">
                 <button class="btn btn-primary" onclick={doPack} disabled={busy || !srcDir || !archivePath}>
@@ -746,6 +765,24 @@
     margin: 6px 0 0;
     color: var(--text-2);
     font-size: 13px;
+  }
+
+  .exclude {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface-2);
+    color: var(--text);
+    font: 13px/1.5 var(--mono);
+    resize: vertical;
+  }
+
+  .exclude:focus {
+    border-color: var(--accent);
+    outline: none;
   }
 
   /* Path picker */

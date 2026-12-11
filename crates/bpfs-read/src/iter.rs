@@ -331,6 +331,7 @@ mod tests {
                 block_size: DATA_BLOCK_SIZE,
                 signing_key: None,
                 existing_blobs: &NoExistingBlobs,
+                exclude: None,
             },
         )
         .unwrap();
@@ -557,6 +558,7 @@ mod tests {
                 block_size: DATA_BLOCK_SIZE,
                 signing_key: None,
                 existing_blobs: &NoExistingBlobs,
+                exclude: None,
             },
         )
         .unwrap();
@@ -641,6 +643,7 @@ mod tests {
                 block_size: DATA_BLOCK_SIZE,
                 signing_key: None,
                 existing_blobs: &NoExistingBlobs,
+                exclude: None,
             },
         )
         .err()

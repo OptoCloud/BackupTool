@@ -42,6 +42,14 @@ enum Command {
         /// Sign the new snapshot with this private key file (see `keygen`)
         #[arg(long, value_name = "FILE")]
         sign_key: Option<String>,
+        /// Leave out paths matching this gitignore-style pattern, relative
+        /// to SRC (repeatable), e.g. `node_modules/`, `*.tmp`, `/build`
+        #[arg(long, value_name = "PATTERN")]
+        exclude: Vec<String>,
+        /// Read exclude patterns from this file, one per line, in
+        /// .gitignore format (repeatable)
+        #[arg(long, value_name = "FILE")]
+        exclude_from: Vec<std::path::PathBuf>,
     },
     /// Create a signing key pair: OUT (private) and OUT.pub (public)
     Keygen { out: String },
@@ -78,12 +86,16 @@ fn main() -> Result<()> {
             final_hash,
             compression,
             sign_key,
+            exclude,
+            exclude_from,
         } => cmd::pack::run(
             &src,
             &out,
             final_hash,
             compression.into(),
             sign_key.as_deref(),
+            &exclude,
+            &exclude_from,
         ),
         Command::Keygen { out } => cmd::keys::keygen(&out),
         Command::Ls { archive, tree } => cmd::ls::run(&archive, tree),

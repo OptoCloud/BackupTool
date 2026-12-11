@@ -48,11 +48,16 @@ pnpm tauri build    # produce installers
 
 ```sh
 bpfs-cli pack <SRC> <OUT> [--final-hash] [--compression zstd|brotli|none] [--sign-key <FILE>]
+             [--exclude <PATTERN>...] [--exclude-from <FILE>...]
 bpfs-cli ls <ARCHIVE> [--tree]
 bpfs-cli extract <ARCHIVE> <DEST> [--path <PATH>...] [--overwrite]
 bpfs-cli verify <ARCHIVE> [--deep] [--public-key <KEY>]
 bpfs-cli keygen <OUT>
 ```
+
+### Excluding files
+
+`--exclude` takes a pattern in .gitignore syntax, relative to `SRC`, and can be repeated: `node_modules/` skips every folder of that name, `*.tmp` skips matching files anywhere, `/build` only matches at the top level, and `!keep.tmp` re-includes a file. `--exclude-from` reads patterns from a file in .gitignore format. Nothing inside an excluded folder is visited. An archive written inside `SRC` is always left out. The GUI has the same patterns under Exclude.
 
 ### Signing
 

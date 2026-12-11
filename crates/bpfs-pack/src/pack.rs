@@ -30,6 +30,7 @@ use crate::encode::header::write_header;
 use crate::interner::StringInterner;
 use crate::policy::CompressionPolicy;
 use crate::scan::collector::FileCollector;
+use crate::scan::exclude::ExcludeRules;
 use crate::scan::types::FileEntry as ScannedFile;
 
 /// A blob already known to exist in some earlier generation of the archive
@@ -68,6 +69,8 @@ pub struct PackOptions<'a> {
     pub block_size: u32,
     pub signing_key: Option<&'a SigningKey>,
     pub existing_blobs: &'a dyn ExistingBlobLookup,
+    /// Paths to leave out, or `None` to back up everything.
+    pub exclude: Option<&'a ExcludeRules>,
 }
 
 pub struct PackSummary {
@@ -182,6 +185,9 @@ pub fn pack_directory_with_monitor<W: Write>(
 
     // 1) Scan the filesystem tree.
     let mut collector = FileCollector::new();
+    if let Some(rules) = options.exclude {
+        collector.set_excludes(rules.clone());
+    }
     let mut scanned = 0u64;
     let report_scan = |done| {
         monitor.progress(Progress {
@@ -209,6 +215,12 @@ pub fn pack_directory_with_monitor<W: Write>(
             n => format!(", {n} symlinks"),
         }
     ));
+    if collector.excluded > 0 {
+        monitor.log(&format!(
+            "Excluded {} files and folders",
+            collector.excluded
+        ));
+    }
 
     // 2) Dedupe + hash + entropy-analyze file contents into blobs.
     let hashed = AtomicU64::new(0);
@@ -633,6 +645,18 @@ pub fn pack_into_file(
         (file, None)
     };
 
+    // An archive inside the folder being backed up must not back up itself.
+    let mut excludes = options.exclude.cloned().unwrap_or_default();
+    if let (Ok(archive), Ok(root)) = (fs::canonicalize(archive_path), fs::canonicalize(root)) {
+        if let Ok(rel) = archive.strip_prefix(&root) {
+            excludes.exclude_path(rel.to_path_buf());
+        }
+    }
+    let options = PackOptions {
+        exclude: (!excludes.is_empty()).then_some(&excludes),
+        ..options
+    };
+
     let result = (|| {
         let mut handle = &file;
         handle.seek(SeekFrom::End(0))?;
@@ -688,6 +712,7 @@ mod tests {
             block_size: DATA_BLOCK_SIZE,
             signing_key: None,
             existing_blobs: &NoExistingBlobs,
+            exclude: None,
         }
     }
 
@@ -903,5 +928,24 @@ mod tests {
         let policy = default_policy();
         assert!(pack_into_file(&archive, src.path(), false, options(&policy), &NoMonitor).is_err());
         assert_eq!(fs::read(&archive).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn archive_inside_the_source_is_not_backed_up() {
+        let src = tempdir().unwrap();
+        fs::write(src.path().join("a.txt"), b"data").unwrap();
+        fs::create_dir(src.path().join("out")).unwrap();
+        let archive = src.path().join("out/backup.bpfs");
+
+        let policy = default_policy();
+        let first = pack_into_file(&archive, src.path(), false, options(&policy), &NoMonitor);
+        assert_eq!(first.unwrap().file_count, 1);
+        // Appending must also skip the (now non-empty) archive.
+        let opts = PackOptions {
+            generation_idx: 1,
+            ..options(&policy)
+        };
+        let second = pack_into_file(&archive, src.path(), true, opts, &NoMonitor).unwrap();
+        assert_eq!(second.file_count, 1);
     }
 }
