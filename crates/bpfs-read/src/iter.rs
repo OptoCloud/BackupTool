@@ -85,6 +85,50 @@ pub fn current_symlinks(gen: &Generation) -> Result<Vec<ResolvedSymlink>> {
     Ok(out)
 }
 
+/// Resolves every directory in `gen` except the root to its full
+/// archive-relative path. Restoring these recreates empty directories too.
+pub fn current_dirs(gen: &Generation) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::with_capacity(gen.dirs.len());
+    for idx in 0..gen.dirs.len() {
+        let path = resolve_dir_path(gen, idx as u32)?;
+        if !path.as_os_str().is_empty() {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
+/// The entries of a snapshot to restore with [`extract_files`].
+#[derive(Debug, Clone, Default)]
+pub struct Selection {
+    pub files: Vec<ResolvedFile>,
+    pub symlinks: Vec<ResolvedSymlink>,
+    pub dirs: Vec<PathBuf>,
+}
+
+impl Selection {
+    /// Every file, symlink and directory in `gen`.
+    pub fn all(gen: &Generation) -> Result<Self> {
+        Ok(Self {
+            files: current_files(gen)?,
+            symlinks: current_symlinks(gen)?,
+            dirs: current_dirs(gen)?,
+        })
+    }
+
+    /// Keeps only entries at or below one of `prefixes` (archive-relative).
+    /// An empty `prefixes` keeps everything.
+    pub fn retain_under(&mut self, prefixes: &[PathBuf]) {
+        if prefixes.is_empty() {
+            return;
+        }
+        let keep = |p: &Path| prefixes.iter().any(|prefix| p.starts_with(prefix));
+        self.files.retain(|f| keep(&f.path));
+        self.symlinks.retain(|l| keep(&l.path));
+        self.dirs.retain(|d| keep(d));
+    }
+}
+
 /// Reads one resolved file's bytes into memory.
 pub fn extract_file_bytes<R: Read + Seek>(
     archive: &Archive<R>,
@@ -177,25 +221,32 @@ fn create_symlink(target: &Path, link: &Path, target_is_dir: bool) -> std::io::R
 pub struct ExtractSummary {
     pub files: usize,
     pub symlinks: usize,
+    pub dirs: usize,
     pub bytes: u64,
 }
 
 const COPY_CHUNK: usize = 1024 * 1024;
 
-/// Writes `files` and `symlinks` (resolved from `gen`) under `dest`,
-/// streaming each blob. Fails before writing anything if a target exists and
+/// Writes the directories, files and symlinks of `selection` (resolved from
+/// `gen`) under `dest`, streaming each blob. Directories are created first,
+/// so empty ones are restored too; an existing directory is reused. Fails
+/// before writing anything if a file or symlink target exists and
 /// `overwrite` is false. A file interrupted by an error or cancellation is
 /// removed. Symlinks are created after every file, and nothing is written
 /// through an existing symlink.
 pub fn extract_files<R: Read + Seek>(
     archive: &Archive<R>,
     gen: &Generation,
-    files: &[ResolvedFile],
-    symlinks: &[ResolvedSymlink],
+    selection: &Selection,
     dest: &Path,
     overwrite: bool,
     monitor: &dyn Monitor,
 ) -> Result<ExtractSummary> {
+    let Selection {
+        files,
+        symlinks,
+        dirs,
+    } = selection;
     let mut total = 0u64;
     for r in files {
         check_relative(&r.path)?;
@@ -207,6 +258,18 @@ pub fn extract_files<R: Read + Seek>(
     }
     for l in symlinks {
         check_relative(&l.path)?;
+    }
+    for d in dirs {
+        check_relative(d)?;
+        let target = dest.join(d);
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return Err(ArchiveError::Format(format!(
+                    "{} exists and is not a directory",
+                    target.display()
+                )));
+            }
+        }
     }
     if !overwrite {
         let paths = files.iter().map(|r| &r.path);
@@ -222,6 +285,11 @@ pub fn extract_files<R: Read + Seek>(
     }
 
     fs::create_dir_all(dest)?;
+    for d in dirs {
+        monitor.checkpoint()?;
+        check_no_symlink_ancestors(dest, d)?;
+        fs::create_dir_all(dest.join(d))?;
+    }
     let mut buf = vec![0u8; COPY_CHUNK];
     let mut done = 0u64;
     for r in files {
@@ -296,6 +364,7 @@ pub fn extract_files<R: Read + Seek>(
     Ok(ExtractSummary {
         files: files.len(),
         symlinks: symlinks.len(),
+        dirs: dirs.len(),
         bytes: done,
     })
 }
@@ -379,37 +448,86 @@ mod tests {
 
         let archive = pack_tree(src.path());
         let gen = archive.latest();
-        let resolved = current_files(gen).unwrap();
+        let selection = Selection::all(gen).unwrap();
 
         let dest = tempdir().unwrap();
-        let summary = extract_files(
-            &archive,
-            gen,
-            &resolved,
-            &[],
-            dest.path(),
-            false,
-            &NoMonitor,
-        )
-        .unwrap();
+        let summary =
+            extract_files(&archive, gen, &selection, dest.path(), false, &NoMonitor).unwrap();
         assert_eq!(summary.files, 2);
+        assert_eq!(summary.dirs, 2);
         assert_eq!(summary.bytes, 6);
         assert_eq!(fs::read(dest.path().join("x/y/z.txt")).unwrap(), b"nested");
         assert_eq!(fs::read(dest.path().join("empty.txt")).unwrap(), b"");
 
-        assert!(extract_files(
-            &archive,
-            gen,
-            &resolved,
-            &[],
-            dest.path(),
-            false,
-            &NoMonitor
-        )
-        .is_err());
-        assert!(
-            extract_files(&archive, gen, &resolved, &[], dest.path(), true, &NoMonitor).is_ok()
+        assert!(extract_files(&archive, gen, &selection, dest.path(), false, &NoMonitor).is_err());
+        assert!(extract_files(&archive, gen, &selection, dest.path(), true, &NoMonitor).is_ok());
+    }
+
+    #[test]
+    fn empty_directories_are_restored() {
+        let src = tempdir().unwrap();
+        fs::create_dir_all(src.path().join("empty/nested-empty")).unwrap();
+        fs::create_dir_all(src.path().join("full")).unwrap();
+        fs::write(src.path().join("full/f.txt"), b"f").unwrap();
+
+        let archive = pack_tree(src.path());
+        let gen = archive.latest();
+        let mut dirs = current_dirs(gen).unwrap();
+        dirs.sort();
+        assert_eq!(
+            dirs,
+            [
+                PathBuf::from("empty"),
+                PathBuf::from("empty/nested-empty"),
+                PathBuf::from("full")
+            ]
         );
+
+        let dest = tempdir().unwrap();
+        let selection = Selection::all(gen).unwrap();
+        extract_files(&archive, gen, &selection, dest.path(), false, &NoMonitor).unwrap();
+        assert!(dest.path().join("empty/nested-empty").is_dir());
+        assert_eq!(fs::read(dest.path().join("full/f.txt")).unwrap(), b"f");
+
+        // Existing directories are reused, not reported as conflicts.
+        fs::remove_file(dest.path().join("full/f.txt")).unwrap();
+        extract_files(&archive, gen, &selection, dest.path(), false, &NoMonitor).unwrap();
+    }
+
+    #[test]
+    fn a_file_where_a_directory_belongs_is_an_error() {
+        let src = tempdir().unwrap();
+        fs::create_dir(src.path().join("d")).unwrap();
+        let archive = pack_tree(src.path());
+        let gen = archive.latest();
+
+        let dest = tempdir().unwrap();
+        fs::write(dest.path().join("d"), b"in the way").unwrap();
+        let selection = Selection::all(gen).unwrap();
+        assert!(extract_files(&archive, gen, &selection, dest.path(), true, &NoMonitor).is_err());
+        assert_eq!(fs::read(dest.path().join("d")).unwrap(), b"in the way");
+    }
+
+    #[test]
+    fn retain_under_filters_every_kind_of_entry() {
+        let src = tempdir().unwrap();
+        fs::create_dir_all(src.path().join("keep/empty")).unwrap();
+        fs::create_dir_all(src.path().join("drop/empty")).unwrap();
+        fs::write(src.path().join("keep/a.txt"), b"a").unwrap();
+        fs::write(src.path().join("drop/b.txt"), b"b").unwrap();
+        let archive = pack_tree(src.path());
+
+        let mut selection = Selection::all(archive.latest()).unwrap();
+        selection.retain_under(&[PathBuf::from("keep")]);
+        let files: Vec<_> = selection.files.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(files, [PathBuf::from("keep/a.txt")]);
+        let mut dirs = selection.dirs.clone();
+        dirs.sort();
+        assert_eq!(dirs, [PathBuf::from("keep"), PathBuf::from("keep/empty")]);
+
+        let mut all = Selection::all(archive.latest()).unwrap();
+        all.retain_under(&[]);
+        assert_eq!(all.files.len(), 2);
     }
 
     #[test]
@@ -434,9 +552,14 @@ mod tests {
         overwrite: bool,
     ) -> Result<ExtractSummary> {
         let gen = archive.latest();
-        let files = current_files(gen)?;
-        let links = current_symlinks(gen)?;
-        extract_files(archive, gen, &files, &links, dest, overwrite, &NoMonitor)
+        extract_files(
+            archive,
+            gen,
+            &Selection::all(gen)?,
+            dest,
+            overwrite,
+            &NoMonitor,
+        )
     }
 
     #[cfg(unix)]

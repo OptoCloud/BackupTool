@@ -138,7 +138,6 @@ fn pack_list_extract_and_verify_roundtrip() {
 }
 
 #[test]
-#[ignore = "known bug: empty directories are stored but not recreated on extract"]
 fn empty_directories_are_restored() {
     let f = fixture();
     ok(bpfs(&[&"pack", &f.src, &f.archive]));
