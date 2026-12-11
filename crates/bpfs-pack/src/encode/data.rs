@@ -1,8 +1,9 @@
 use crate::io::le::WriteLeExt;
 use bpfs_core::types::enums::CompressionType;
-use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{self, Error, ErrorKind, Write};
+use std::sync::{mpsc, Arc, Mutex};
 
 /// zstd level for data blocks.
 pub const ZSTD_LEVEL: i32 = 6;
@@ -13,8 +14,8 @@ const ZSTD_WINDOW_LOG: u32 = 26;
 pub const BROTLI_QUALITY: u32 = 9;
 const BROTLI_WINDOW: u32 = 24;
 
-/// Upper bound on memory held by blocks waiting to be compressed and their
-/// compressed output.
+/// Upper bound on memory held by blocks being compressed (raw and compressed
+/// copies of each).
 const MEMORY_BUDGET: usize = 1024 * 1024 * 1024;
 
 /// Size of the fixed DataSection header.
@@ -22,7 +23,7 @@ pub const SECTION_HEADER_SIZE: usize = 4 + 1 + 3 + 4;
 /// Size of each block header.
 pub const BLOCK_HEADER_SIZE: usize = 4 + 4 + 32;
 
-/// Streams one DataSection (generation-local):
+/// Writes one DataSection (generation-local):
 ///
 /// ```text
 /// u32 name_stridx
@@ -37,105 +38,165 @@ pub const BLOCK_HEADER_SIZE: usize = 4 + 4 + 32;
 /// u32 0, u32 0               // terminator (8 bytes, no hash)
 /// ```
 ///
-/// Raw bytes written to the encoder are cut into `block_size` blocks, which
-/// are compressed in parallel batches and written in order.
-pub struct SectionEncoder<'a, W: Write> {
-    out: &'a mut W,
+/// `produce` writes the section's raw bytes to the sink it is given, on the
+/// calling thread. Each full block is handed to a worker thread at once, so
+/// reading the source overlaps with compressing earlier blocks; finished
+/// blocks are written to `out` in order. `on_block_done` is called from the
+/// workers with each block's uncompressed size once it is compressed.
+pub fn write_section<W: Write>(
+    out: &mut W,
+    name_stridx: u32,
     compression: CompressionType,
-    block_size: usize,
-    max_batch: usize,
-    pending: Vec<Vec<u8>>,
-    current: Vec<u8>,
-    on_block_done: &'a (dyn Fn(u64) + Sync),
-}
+    block_size: u32,
+    on_block_done: &(dyn Fn(u64) + Sync),
+    produce: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
+    if !matches!(
+        compression,
+        CompressionType::None | CompressionType::Brotli | CompressionType::Zstd
+    ) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            format!("CompressionType {compression:?} is not implemented for encoding"),
+        ));
+    }
+    if block_size == 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "block size must be non-zero",
+        ));
+    }
 
-impl<'a, W: Write> SectionEncoder<'a, W> {
-    /// Writes the section header. `on_block_done` is called (possibly from
-    /// worker threads) with each block's uncompressed size once compressed.
-    pub fn new(
-        out: &'a mut W,
-        name_stridx: u32,
-        compression: CompressionType,
-        block_size: u32,
-        on_block_done: &'a (dyn Fn(u64) + Sync),
-    ) -> io::Result<Self> {
-        match compression {
-            CompressionType::None | CompressionType::Brotli | CompressionType::Zstd => {}
-            other => {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("CompressionType {other:?} is not implemented for encoding"),
-                ))
-            }
+    out.write_u32_le(name_stridx)?;
+    out.write_u8(compression as u8)?;
+    out.write_all(&[0u8; 3])?;
+    out.write_u32_le(block_size)?;
+
+    let block_size = block_size as usize;
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    // Blocks in flight: enough to keep every worker busy while the next one
+    // is filled, within the memory budget.
+    let max_in_flight = (MEMORY_BUDGET / (2 * block_size)).clamp(1, threads + 1);
+    let workers = max_in_flight.min(threads);
+
+    // Rendezvous: a block is handed over only when a worker is free to take it.
+    let (job_tx, job_rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(0);
+    // Only the workers hold the receiver, so if they all stop, sending fails
+    // instead of waiting forever.
+    let job_rx = Arc::new(Mutex::new(job_rx));
+    let (done_tx, done_rx) = mpsc::channel::<(u64, io::Result<EncodedBlock>)>();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (job_rx, done_tx) = (Arc::clone(&job_rx), done_tx.clone());
+            scope.spawn(move || {
+                let mut compressor = BlockCompressor::new(compression);
+                loop {
+                    // Take the lock only to receive, so other workers can
+                    // pick up jobs while this one compresses.
+                    let job = job_rx.lock().unwrap().recv();
+                    let Ok((seq, raw)) = job else { break };
+                    let result = compressor.encode(raw);
+                    if let Ok(block) = &result {
+                        on_block_done(block.raw_len as u64);
+                    }
+                    if done_tx.send((seq, result)).is_err() {
+                        break;
+                    }
+                }
+            });
         }
-        if block_size == 0 {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "block size must be non-zero",
-            ));
-        }
+        drop((job_rx, done_tx));
 
-        out.write_u32_le(name_stridx)?;
-        out.write_u8(compression as u8)?;
-        out.write_all(&[0u8; 3])?;
-        out.write_u32_le(block_size)?;
-
-        let block_size = block_size as usize;
-        let max_batch = (MEMORY_BUDGET / (2 * block_size)).clamp(1, rayon::current_num_threads());
-        Ok(Self {
-            out,
-            compression,
+        let mut sink = BlockSink {
+            out: &mut *out,
             block_size,
-            max_batch,
-            pending: Vec::new(),
+            max_in_flight,
             current: Vec::new(),
-            on_block_done,
-        })
-    }
+            job_tx: Some(job_tx),
+            done_rx,
+            submitted: 0,
+            written: 0,
+            finished: BTreeMap::new(),
+        };
+        produce(&mut sink)?;
+        sink.finish()
+        // Leaving the scope drops the job sender, which stops the workers.
+    })?;
 
-    /// Flushes remaining data and writes the terminator.
-    pub fn finish(mut self) -> io::Result<()> {
-        if !self.current.is_empty() {
-            let block = std::mem::take(&mut self.current);
-            self.pending.push(block);
+    out.write_u32_le(0)?;
+    out.write_u32_le(0)
+}
+
+struct EncodedBlock {
+    raw_len: usize,
+    stored: Vec<u8>,
+    hash: [u8; 32],
+}
+
+/// Cuts written bytes into blocks, sends them to the workers and writes the
+/// compressed results in order.
+struct BlockSink<'a, W: Write> {
+    out: &'a mut W,
+    block_size: usize,
+    max_in_flight: usize,
+    current: Vec<u8>,
+    job_tx: Option<mpsc::SyncSender<(u64, Vec<u8>)>>,
+    done_rx: mpsc::Receiver<(u64, io::Result<EncodedBlock>)>,
+    submitted: u64,
+    written: u64,
+    /// Compressed blocks that arrived before an earlier one.
+    finished: BTreeMap<u64, EncodedBlock>,
+}
+
+impl<W: Write> BlockSink<'_, W> {
+    fn submit_current(&mut self) -> io::Result<()> {
+        while self.submitted - self.written >= self.max_in_flight as u64 {
+            self.write_next_block()?;
         }
-        self.flush_pending()?;
-        self.out.write_u32_le(0)?;
-        self.out.write_u32_le(0)?;
+        let block = std::mem::take(&mut self.current);
+        let sender = self.job_tx.as_ref().expect("not finished");
+        sender
+            .send((self.submitted, block))
+            .map_err(|_| Error::other("compression worker stopped"))?;
+        self.submitted += 1;
         Ok(())
     }
 
-    fn flush_pending(&mut self) -> io::Result<()> {
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        let compression = self.compression;
-        let on_block_done = self.on_block_done;
-        let encoded = std::mem::take(&mut self.pending)
-            .into_par_iter()
-            .map(|raw| {
-                let raw_len = raw.len();
-                let stored = compress_block(compression, raw)?;
-                let hash: [u8; 32] = Sha256::digest(&stored).into();
-                on_block_done(raw_len as u64);
-                Ok((raw_len, stored, hash))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+    /// Waits for the next block in order and writes it.
+    fn write_next_block(&mut self) -> io::Result<()> {
+        let block = loop {
+            if let Some(block) = self.finished.remove(&self.written) {
+                break block;
+            }
+            let (seq, result) = self
+                .done_rx
+                .recv()
+                .map_err(|_| Error::other("compression worker stopped"))?;
+            self.finished.insert(seq, result?);
+        };
+        let stored_len = u32::try_from(block.stored.len())
+            .map_err(|_| Error::new(ErrorKind::InvalidData, "compressed block exceeds 4 GiB"))?;
+        self.out.write_u32_le(block.raw_len as u32)?;
+        self.out.write_u32_le(stored_len)?;
+        self.out.write_all(&block.hash)?;
+        self.out.write_all(&block.stored)?;
+        self.written += 1;
+        Ok(())
+    }
 
-        for (raw_len, stored, hash) in encoded {
-            self.out.write_u32_le(raw_len as u32)?;
-            self.out
-                .write_u32_le(u32::try_from(stored.len()).map_err(|_| {
-                    Error::new(ErrorKind::InvalidData, "compressed block exceeds 4 GiB")
-                })?)?;
-            self.out.write_all(&hash)?;
-            self.out.write_all(&stored)?;
+    fn finish(mut self) -> io::Result<()> {
+        if !self.current.is_empty() {
+            self.submit_current()?;
+        }
+        self.job_tx = None;
+        while self.written < self.submitted {
+            self.write_next_block()?;
         }
         Ok(())
     }
 }
 
-impl<W: Write> Write for SectionEncoder<'_, W> {
+impl<W: Write> Write for BlockSink<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.current.capacity() == 0 {
             self.current.reserve_exact(self.block_size);
@@ -143,11 +204,7 @@ impl<W: Write> Write for SectionEncoder<'_, W> {
         let n = buf.len().min(self.block_size - self.current.len());
         self.current.extend_from_slice(&buf[..n]);
         if self.current.len() == self.block_size {
-            let block = std::mem::take(&mut self.current);
-            self.pending.push(block);
-            if self.pending.len() >= self.max_batch {
-                self.flush_pending()?;
-            }
+            self.submit_current()?;
         }
         Ok(n)
     }
@@ -157,32 +214,67 @@ impl<W: Write> Write for SectionEncoder<'_, W> {
     }
 }
 
-fn compress_block(compression: CompressionType, raw: Vec<u8>) -> io::Result<Vec<u8>> {
-    match compression {
-        CompressionType::None => Ok(raw),
-        CompressionType::Brotli => {
-            let mut writer = brotli::CompressorWriter::new(
-                Vec::with_capacity(raw.len() / 2),
-                64 * 1024,
-                BROTLI_QUALITY,
-                BROTLI_WINDOW,
-            );
-            writer.write_all(&raw)?;
-            writer.flush()?;
-            Ok(writer.into_inner())
+/// Per-worker compression state. A zstd context with a 64 MiB window is
+/// costly to set up, so each worker keeps one for all its blocks.
+struct BlockCompressor {
+    compression: CompressionType,
+    zstd: Option<zstd::bulk::Compressor<'static>>,
+}
+
+impl BlockCompressor {
+    fn new(compression: CompressionType) -> Self {
+        Self {
+            compression,
+            zstd: None,
         }
-        CompressionType::Zstd => {
-            use zstd::zstd_safe::CParameter;
-            let mut compressor = zstd::bulk::Compressor::new(ZSTD_LEVEL)?;
-            compressor.set_parameter(CParameter::EnableLongDistanceMatching(true))?;
-            compressor.set_parameter(CParameter::WindowLog(ZSTD_WINDOW_LOG))?;
-            compressor.compress(&raw)
-        }
-        other => Err(Error::new(
-            ErrorKind::InvalidInput,
-            format!("CompressionType {other:?} is not implemented for encoding"),
-        )),
     }
+
+    fn encode(&mut self, raw: Vec<u8>) -> io::Result<EncodedBlock> {
+        let raw_len = raw.len();
+        let stored = self.compress(raw)?;
+        let hash = Sha256::digest(&stored).into();
+        Ok(EncodedBlock {
+            raw_len,
+            stored,
+            hash,
+        })
+    }
+
+    fn compress(&mut self, raw: Vec<u8>) -> io::Result<Vec<u8>> {
+        match self.compression {
+            CompressionType::None => Ok(raw),
+            CompressionType::Brotli => {
+                let mut writer = brotli::CompressorWriter::new(
+                    Vec::with_capacity(raw.len() / 2),
+                    64 * 1024,
+                    BROTLI_QUALITY,
+                    BROTLI_WINDOW,
+                );
+                writer.write_all(&raw)?;
+                writer.flush()?;
+                Ok(writer.into_inner())
+            }
+            CompressionType::Zstd => {
+                let compressor = match &mut self.zstd {
+                    Some(c) => c,
+                    slot => slot.insert(new_zstd_compressor()?),
+                };
+                compressor.compress(&raw)
+            }
+            other => Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!("CompressionType {other:?} is not implemented for encoding"),
+            )),
+        }
+    }
+}
+
+fn new_zstd_compressor() -> io::Result<zstd::bulk::Compressor<'static>> {
+    use zstd::zstd_safe::CParameter;
+    let mut compressor = zstd::bulk::Compressor::new(ZSTD_LEVEL)?;
+    compressor.set_parameter(CParameter::EnableLongDistanceMatching(true))?;
+    compressor.set_parameter(CParameter::WindowLog(ZSTD_WINDOW_LOG))?;
+    Ok(compressor)
 }
 
 /// Writes a whole section from an in-memory buffer.
@@ -193,9 +285,14 @@ pub fn write_data_section<W: Write>(
     block_size: u32,
     raw: &[u8],
 ) -> io::Result<()> {
-    let mut encoder = SectionEncoder::new(writer, name_stridx, compression, block_size, &|_| {})?;
-    encoder.write_all(raw)?;
-    encoder.finish()
+    write_section(
+        writer,
+        name_stridx,
+        compression,
+        block_size,
+        &|_| {},
+        |sink| sink.write_all(raw),
+    )
 }
 
 #[cfg(test)]
@@ -251,11 +348,47 @@ mod tests {
             total.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         };
         let mut buf = Vec::new();
-        let mut enc =
-            SectionEncoder::new(&mut buf, 0, CompressionType::Zstd, 64, &on_block).unwrap();
-        enc.write_all(&[1u8; 1000]).unwrap();
-        enc.finish().unwrap();
+        write_section(&mut buf, 0, CompressionType::Zstd, 64, &on_block, |sink| {
+            sink.write_all(&[1u8; 1000])
+        })
+        .unwrap();
         assert_eq!(total.into_inner(), 1000);
+    }
+
+    #[test]
+    fn many_blocks_are_written_in_order() {
+        // Blocks of different content compress at different speeds, so
+        // workers finish out of order.
+        let raw: Vec<u8> = (0..200u32)
+            .flat_map(|i| {
+                let fill = if i % 3 == 0 { i as u8 } else { (i * 7) as u8 };
+                std::iter::repeat_n(fill, 1000 + (i as usize % 5) * 50)
+            })
+            .collect();
+        let mut buf = Vec::new();
+        write_data_section(&mut buf, 0, CompressionType::Zstd, 777, &raw).unwrap();
+
+        let mut decoded = Vec::new();
+        let mut pos = SECTION_HEADER_SIZE;
+        for (raw_len, stored) in block_headers(&buf) {
+            let data = &buf[pos + BLOCK_HEADER_SIZE..pos + BLOCK_HEADER_SIZE + stored as usize];
+            let block = zstd::bulk::decompress(data, raw_len as usize).unwrap();
+            assert_eq!(block.len(), raw_len as usize);
+            decoded.extend(block);
+            pos += BLOCK_HEADER_SIZE + stored as usize;
+        }
+        assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn producer_errors_stop_the_section() {
+        let mut buf = Vec::new();
+        let err = write_section(&mut buf, 0, CompressionType::Zstd, 64, &|_| {}, |sink| {
+            sink.write_all(&[5u8; 10_000])?; // many blocks already in flight
+            Err(Error::other("cancelled"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "cancelled");
     }
 
     #[test]

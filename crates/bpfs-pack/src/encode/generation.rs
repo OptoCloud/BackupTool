@@ -8,7 +8,7 @@ use bpfs_core::types::enums::CompressionType;
 use bpfs_core::types::packed::{BlobEntry, DirectoryEntry, FileEntry, SymlinkEntry};
 use ed25519_dalek::SigningKey;
 
-use crate::encode::data::SectionEncoder;
+use crate::encode::data::write_section;
 use crate::encode::{entries, strings};
 use crate::io::writers::{CountingWriter, HashWriter};
 
@@ -141,15 +141,14 @@ pub fn write_generation_with_progress<W: Write>(
 
         hw.write_u32_le(u32::try_from(input.data_sections.len()).unwrap())?;
         for (idx, spec) in input.data_sections.iter().enumerate() {
-            let mut encoder = SectionEncoder::new(
+            write_section(
                 &mut hw,
                 spec.name_stridx,
                 spec.compression,
                 input.block_size,
                 on_block_done,
+                |sink| sections.write_section(idx, sink),
             )?;
-            sections.write_section(idx, &mut encoder)?;
-            encoder.finish()?;
         }
 
         for h in input.blob_hashes {

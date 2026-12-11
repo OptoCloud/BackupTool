@@ -45,7 +45,7 @@ fn invalid(msg: impl Into<String>) -> Error {
 }
 
 /// Reads a DataSection header and its block headers, seeking past block data.
-/// See `bpfs_pack::encode::data::SectionEncoder` for the layout.
+/// See `bpfs_pack::encode::data::write_section` for the layout.
 pub fn index_data_section<R: Read + Seek>(reader: &mut R) -> io::Result<SectionIndex> {
     let start = reader.stream_position()?;
     let file_len = reader.seek(SeekFrom::End(0))?;
