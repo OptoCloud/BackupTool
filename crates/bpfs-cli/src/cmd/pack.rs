@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use bpfs_core::constants::DATA_BLOCK_SIZE;
+use bpfs_core::constants::{DATA_BLOCK_SIZE, VERSION};
 use bpfs_core::types::enums::CompressionType;
 use bpfs_pack::pack::{
     pack_into_file, ExistingBlob, ExistingBlobLookup, NoExistingBlobs, PackOptions,
@@ -38,7 +38,8 @@ pub fn run(src: &str, out: &str, final_hash: bool, compression: CompressionType)
 
     let appending = out_path.exists();
 
-    let (generation_idx, previous_integrity_hash, existing_blobs): (
+    let (format_version, generation_idx, previous_integrity_hash, existing_blobs): (
+        u16,
         u32,
         [u8; 32],
         Box<dyn ExistingBlobLookup>,
@@ -59,12 +60,13 @@ pub fn run(src: &str, out: &str, final_hash: bool, compression: CompressionType)
         }
 
         (
+            archive.version,
             archive.generations.len() as u32,
             archive.latest().integrity_hash,
             Box::new(BlobIndex(map)),
         )
     } else {
-        (0, [0u8; 32], Box::new(NoExistingBlobs))
+        (VERSION, 0, [0u8; 32], Box::new(NoExistingBlobs))
     };
 
     let summary = pack_into_file(
@@ -72,6 +74,7 @@ pub fn run(src: &str, out: &str, final_hash: bool, compression: CompressionType)
         src_path,
         appending,
         PackOptions {
+            format_version,
             generation_idx,
             previous_integrity_hash,
             policy: &policy,
@@ -86,8 +89,12 @@ pub fn run(src: &str, out: &str, final_hash: bool, compression: CompressionType)
     drop(monitor);
 
     println!(
-        "wrote generation {generation_idx}: {} files, {} dirs, {} blobs ({} new bytes)",
-        summary.file_count, summary.dir_count, summary.blob_count, summary.new_blob_bytes
+        "wrote generation {generation_idx}: {} files, {} dirs, {} symlinks, {} blobs ({} new bytes)",
+        summary.file_count,
+        summary.dir_count,
+        summary.symlink_count,
+        summary.blob_count,
+        summary.new_blob_bytes
     );
     if final_hash {
         println!("integrity_hash: {}", to_hex(&summary.integrity_hash));

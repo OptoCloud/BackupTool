@@ -2,7 +2,7 @@ use crate::io::ReadLeExt;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
 
-use bpfs_core::constants::{MAGIC, VERSION};
+use bpfs_core::constants::{MAGIC, MIN_VERSION, VERSION};
 use bpfs_core::errors::{ArchiveError, Result};
 use bpfs_core::progress::{Monitor, NoMonitor, Phase, Progress};
 use bpfs_core::types::packed::BlobEntry;
@@ -50,9 +50,9 @@ pub fn read_archive_with_monitor<R: Read + Seek>(
         return Err(ArchiveError::Format("not a BPFS archive".into()));
     }
     let version = reader.read_u16_le()?;
-    if version != VERSION {
+    if !(MIN_VERSION..=VERSION).contains(&version) {
         return Err(ArchiveError::Format(format!(
-            "unsupported archive version {version} (this build reads version {VERSION})"
+            "unsupported archive version {version} (this build reads versions {MIN_VERSION} to {VERSION})"
         )));
     }
     let flags = reader.read_u16_le()?;
@@ -74,7 +74,7 @@ pub fn read_archive_with_monitor<R: Read + Seek>(
         });
         let idx = u32::try_from(generations.len())
             .map_err(|_| ArchiveError::Format("too many generations".into()))?;
-        let gen = read_generation(&mut reader, idx)?;
+        let gen = read_generation(&mut reader, idx, version)?;
 
         let expected_previous = generations.last().map_or([0u8; 32], |g| g.integrity_hash);
         if gen.previous_integrity_hash != expected_previous {
@@ -230,6 +230,7 @@ mod tests {
 
     fn options() -> PackOptions<'static> {
         PackOptions {
+            format_version: bpfs_core::constants::VERSION,
             generation_idx: 0,
             previous_integrity_hash: [0u8; 32],
             policy: &POLICY,

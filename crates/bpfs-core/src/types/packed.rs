@@ -32,7 +32,7 @@ pub struct DirectoryEntry {
     pub modified_at: u64,
 }
 
-/// 24 bytes on disk.
+/// 28 bytes on disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileEntry {
     pub blob_idx: u32,
@@ -41,6 +41,29 @@ pub struct FileEntry {
     pub created_at: u64,
     pub modified_at: u64,
 }
+
+/// 32 bytes on disk (format version 3 and later). The link target is stored
+/// verbatim as a string, exactly as `readlink` returned it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SymlinkEntry {
+    pub dir_idx: u32,
+    pub name_stridx: u32,
+    pub target_stridx: u32,
+    /// Bit flags, see `SYMLINK_*` constants.
+    pub flags: u32,
+    pub created_at: u64,
+    pub modified_at: u64,
+}
+
+impl SymlinkEntry {
+    pub fn target_is_dir(&self) -> bool {
+        self.flags & SYMLINK_TARGET_IS_DIR != 0
+    }
+}
+
+/// `SymlinkEntry.flags`: the link points at a directory. Windows needs this
+/// to recreate the link with the right kind.
+pub const SYMLINK_TARGET_IS_DIR: u32 = 1;
 
 /// Sentinel meaning "no parent" (this directory is a root).
 pub const NO_PARENT: u32 = u32::MAX;

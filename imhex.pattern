@@ -72,11 +72,28 @@ struct DirectoryEntry {
     timestamp_ms modified_at;
 };
 
-// 24 bytes.
+// 28 bytes.
 struct FileEntry {
     u32 blob_idx;
     u32 dir_idx;
     string_id name;
+    timestamp_ms created_at;
+    timestamp_ms modified_at;
+};
+
+// 32 bytes (version 3+). A symbolic link stored as the link itself: `target`
+// is the link's target verbatim (relative or absolute, possibly dangling).
+// Restorers create symlinks after all files.
+bitfield SymlinkFlags {
+    target_is_dir : 1; // needed to recreate the link on Windows
+    padding       : 31;
+};
+
+struct SymlinkEntry {
+    u32 dir_idx;
+    string_id name;
+    string_id target;
+    SymlinkFlags flags;
     timestamp_ms created_at;
     timestamp_ms modified_at;
 };
@@ -126,6 +143,11 @@ struct Generation {
     DirectoryEntry dirs[dir_count];
     FileEntry      files[file_count];
 
+    if (parent.version >= 3) {
+        u32 symlink_count;
+        SymlinkEntry symlinks[symlink_count];
+    }
+
     u32 data_section_count; // always 2, see DataSection above
     DataSection data_sections[data_section_count];
 
@@ -144,7 +166,7 @@ struct Generation {
 // Top-Level Archive Header (16 bytes)
 struct Archive {
     u32 magic;        // Must be 0x42504653 ('BPFS')
-    u16 version;      // Archive version (currently 2)
+    u16 version;      // Archive version (currently 3; 2 = no symlink table)
     u16 header_flags; // Feature flags, currently unused
     padding[8];        // Reserved, header sums to 16 bytes
     Generation generations[]; // parsed until EOF

@@ -2,7 +2,7 @@
 //! cryptographic hash verification (see `bpfs-read`'s verify module for that).
 
 use crate::errors::{ArchiveError, Result};
-use crate::types::packed::{DirectoryEntry, FileEntry, NO_PARENT};
+use crate::types::packed::{DirectoryEntry, FileEntry, SymlinkEntry, NO_PARENT};
 
 /// Verifies that every directory's `parent_id` either is `NO_PARENT` or
 /// refers to an earlier directory in the slice (parents must be declared
@@ -38,6 +38,19 @@ pub fn validate_file_refs(files: &[FileEntry], dir_count: usize, blob_count: usi
             return Err(ArchiveError::Format(format!(
                 "file {idx} references out-of-bounds blob {}",
                 file.blob_idx
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies every `SymlinkEntry.dir_idx` is in bounds.
+pub fn validate_symlink_refs(symlinks: &[SymlinkEntry], dir_count: usize) -> Result<()> {
+    for (idx, link) in symlinks.iter().enumerate() {
+        if link.dir_idx as usize >= dir_count {
+            return Err(ArchiveError::Format(format!(
+                "symlink {idx} references out-of-bounds directory {}",
+                link.dir_idx
             )));
         }
     }
@@ -119,5 +132,19 @@ mod tests {
     #[test]
     fn file_blob_out_of_bounds_rejected() {
         assert!(validate_file_refs(&[file(0, 5)], 1, 1).is_err());
+    }
+
+    #[test]
+    fn symlink_dir_out_of_bounds_is_rejected() {
+        let link = |dir_idx| SymlinkEntry {
+            dir_idx,
+            name_stridx: 0,
+            target_stridx: 0,
+            flags: 0,
+            created_at: 0,
+            modified_at: 0,
+        };
+        assert!(validate_symlink_refs(&[link(0), link(1)], 2).is_ok());
+        assert!(validate_symlink_refs(&[link(2)], 2).is_err());
     }
 }

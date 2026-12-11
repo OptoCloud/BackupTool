@@ -13,9 +13,12 @@ use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
 
+use bpfs_core::constants::{MIN_VERSION, SYMLINKS_SINCE_VERSION, VERSION};
 use bpfs_core::progress::{Item, Monitor, NoMonitor, Phase, Progress};
 use bpfs_core::types::enums::{CompressionType, SectionKind};
-use bpfs_core::types::packed::{BlobEntry, DirectoryEntry, FileEntry, NO_PARENT};
+use bpfs_core::types::packed::{
+    BlobEntry, DirectoryEntry, FileEntry, SymlinkEntry, NO_PARENT, SYMLINK_TARGET_IS_DIR,
+};
 
 use crate::analyze::blob::{collect_unique_blobs, BlobGroup};
 use crate::encode::generation::{
@@ -49,6 +52,9 @@ impl ExistingBlobLookup for NoExistingBlobs {
 }
 
 pub struct PackOptions<'a> {
+    /// Format version of the archive being written: `VERSION` for a new
+    /// archive, or the existing archive's header version when appending.
+    pub format_version: u16,
     /// Index of the generation being written (0 for a brand-new archive).
     pub generation_idx: u32,
     /// `integrity_hash` of the previous generation, or all-zero for the first.
@@ -66,6 +72,7 @@ pub struct PackSummary {
     pub integrity_hash: [u8; 32],
     pub file_count: usize,
     pub dir_count: usize,
+    pub symlink_count: usize,
     pub blob_count: usize,
     pub new_blob_bytes: u64,
     pub bytes_written: usize,
@@ -126,6 +133,21 @@ pub fn pack_directory_with_monitor<W: Write>(
     if !root.is_dir() {
         anyhow::bail!("pack root must be a directory: {}", root.display());
     }
+    if !(MIN_VERSION..=VERSION).contains(&options.format_version) {
+        anyhow::bail!("unsupported archive version {}", options.format_version);
+    }
+    if write_archive_header && options.format_version != VERSION {
+        anyhow::bail!("new archives must use version {VERSION}");
+    }
+    // A symlinked root is backed up as the directory it points to; only
+    // symlinks *inside* the tree are stored as links.
+    let resolved_root;
+    let root = if root.symlink_metadata()?.file_type().is_symlink() {
+        resolved_root = fs::canonicalize(root)?;
+        resolved_root.as_path()
+    } else {
+        root
+    };
     if !matches!(
         options.compression,
         CompressionType::None | CompressionType::Brotli | CompressionType::Zstd
@@ -157,10 +179,14 @@ pub fn pack_directory_with_monitor<W: Write>(
     }
     let source_bytes: u64 = collector.files.iter().map(|f| f.size_hint).sum();
     monitor.log(&format!(
-        "Found {} files in {} folders ({})",
+        "Found {} files in {} folders ({}){}",
         collector.files.len(),
         collector.directories.len(),
-        fmt_bytes(source_bytes)
+        fmt_bytes(source_bytes),
+        match collector.symlinks.len() {
+            0 => String::new(),
+            n => format!(", {n} symlinks"),
+        }
     ));
 
     // 2) Dedupe + hash + entropy-analyze file contents into blobs.
@@ -331,6 +357,55 @@ pub fn pack_directory_with_monitor<W: Write>(
         });
     }
 
+    // 8b) Symlinks, stored as links with their target verbatim.
+    let mut symlinks = Vec::with_capacity(collector.symlinks.len());
+    if options.format_version < SYMLINKS_SINCE_VERSION {
+        if !collector.symlinks.is_empty() {
+            monitor.log(&format!(
+                "Warning: skipped {} symlinks: this archive uses format version {}, which \
+                 cannot store them. Back up to a new archive to keep symlinks.",
+                collector.symlinks.len(),
+                options.format_version
+            ));
+        }
+    } else {
+        for l in &collector.symlinks {
+            let dir_idx = l
+                .archive_path
+                .parent()
+                .and_then(|p| dir_index_of.get(p))
+                .copied()
+                .with_context(|| {
+                    format!(
+                        "no parent directory recorded for {}",
+                        l.archive_path.display()
+                    )
+                })?;
+            let (Some(name), Some(target)) = (
+                l.archive_path.file_name().and_then(|n| n.to_str()),
+                l.fs_target_path.to_str(),
+            ) else {
+                monitor.log(&format!(
+                    "Warning: skipped symlink {} (name or target is not valid UTF-8)",
+                    l.fs_path.display()
+                ));
+                continue;
+            };
+            symlinks.push(SymlinkEntry {
+                dir_idx,
+                name_stridx: interner.intern(name),
+                target_stridx: interner.intern(target),
+                flags: if l.target_is_dir {
+                    SYMLINK_TARGET_IS_DIR
+                } else {
+                    0
+                },
+                created_at: l.filetimes.created as u64,
+                modified_at: l.filetimes.modified as u64,
+            });
+        }
+    }
+
     // 9) Blob table + parallel hash array, in group order.
     let mut blobs = Vec::with_capacity(groups.len());
     let mut blob_hashes = Vec::with_capacity(groups.len());
@@ -367,12 +442,14 @@ pub fn pack_directory_with_monitor<W: Write>(
 
     let strings = interner.as_strs();
     let input = GenerationInput {
+        version: options.format_version,
         created_at: now_archive_time(),
         strings: &strings,
         blobs: &blobs,
         blob_hashes: &blob_hashes,
         dirs: &dirs,
         files: &files,
+        symlinks: &symlinks,
         data_sections: &data_sections,
         block_size: options.block_size,
         previous_integrity_hash: options.previous_integrity_hash,
@@ -411,6 +488,7 @@ pub fn pack_directory_with_monitor<W: Write>(
         integrity_hash: output.integrity_hash,
         file_count: files.len(),
         dir_count: dirs.len(),
+        symlink_count: symlinks.len(),
         blob_count: blobs.len(),
         new_blob_bytes,
         bytes_written: output.bytes_written,
@@ -581,6 +659,7 @@ mod tests {
 
     fn options(policy: &DefaultCompressionPolicy) -> PackOptions<'_> {
         PackOptions {
+            format_version: bpfs_core::constants::VERSION,
             generation_idx: 0,
             previous_integrity_hash: [0u8; 32],
             policy,

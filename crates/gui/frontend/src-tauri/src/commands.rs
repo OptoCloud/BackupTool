@@ -10,14 +10,14 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::State;
 
-use bpfs_core::constants::DATA_BLOCK_SIZE;
+use bpfs_core::constants::{DATA_BLOCK_SIZE, VERSION};
 use bpfs_core::progress::{Monitor, Phase, Progress};
 use bpfs_core::types::enums::CompressionType;
 use bpfs_pack::pack::{
     pack_into_file, ExistingBlob, ExistingBlobLookup, NoExistingBlobs, PackOptions,
 };
 use bpfs_pack::policy::compression::DefaultCompressionPolicy;
-use bpfs_read::iter::{current_files, extract_files};
+use bpfs_read::iter::{current_files, current_symlinks, extract_files};
 use bpfs_read::verify::{verify_blob_hashes, verify_integrity};
 use bpfs_read::{read_archive_with_monitor, Archive};
 
@@ -331,7 +331,8 @@ fn pack(
         }
     ));
 
-    let (generation_idx, previous_integrity_hash, existing_blobs): (
+    let (format_version, generation_idx, previous_integrity_hash, existing_blobs): (
+        u16,
         u32,
         [u8; 32],
         Box<dyn ExistingBlobLookup>,
@@ -353,12 +354,13 @@ fn pack(
             map.len()
         ));
         (
+            archive.version,
             archive.generations.len() as u32,
             archive.latest().integrity_hash,
             Box::new(BlobIndex(map)),
         )
     } else {
-        (0, [0u8; 32], Box::new(NoExistingBlobs))
+        (VERSION, 0, [0u8; 32], Box::new(NoExistingBlobs))
     };
 
     let policy = DefaultCompressionPolicy {
@@ -369,6 +371,7 @@ fn pack(
         Path::new(src),
         appending,
         PackOptions {
+            format_version,
             generation_idx,
             previous_integrity_hash,
             policy: &policy,
@@ -399,6 +402,8 @@ fn pack(
 pub struct FileEntryDto {
     pub path: String,
     pub size: u64,
+    /// Set for symlinks: where the link points.
+    pub link_target: Option<String>,
 }
 
 #[tauri::command]
@@ -412,8 +417,19 @@ pub async fn list_archive(path: String) -> Result<Vec<FileEntryDto>, String> {
             .map(|r| FileEntryDto {
                 path: r.path.to_string_lossy().into_owned(),
                 size: gen.blobs[gen.files[r.file_idx].blob_idx as usize].raw_size,
+                link_target: None,
             })
             .collect();
+        out.extend(
+            current_symlinks(gen)
+                .map_err(map_err)?
+                .into_iter()
+                .map(|l| FileEntryDto {
+                    path: l.path.to_string_lossy().into_owned(),
+                    size: 0,
+                    link_target: Some(l.target.to_string_lossy().into_owned()),
+                }),
+        );
         out.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
     })
@@ -434,19 +450,25 @@ pub async fn extract_archive(
         let archive = open_archive(&path, monitor)?;
         let gen = archive.latest();
         let files = current_files(gen).map_err(map_err)?;
+        let symlinks = current_symlinks(gen).map_err(map_err)?;
         let summary = extract_files(
             &archive,
             gen,
             &files,
+            &symlinks,
             &PathBuf::from(&dest),
             overwrite,
             monitor,
         )
         .map_err(map_err)?;
         monitor.log(&format!(
-            "Restored {} files ({})",
+            "Restored {} files ({}){}",
             summary.files,
-            fmt_bytes(summary.bytes)
+            fmt_bytes(summary.bytes),
+            match summary.symlinks {
+                0 => String::new(),
+                n => format!(" and {n} symlinks"),
+            }
         ));
         Ok(summary.files)
     })

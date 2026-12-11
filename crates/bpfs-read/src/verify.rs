@@ -172,6 +172,7 @@ mod tests {
             dir,
             true,
             PackOptions {
+                format_version: bpfs_core::constants::VERSION,
                 generation_idx: 0,
                 previous_integrity_hash: [0u8; 32],
                 policy: &POLICY,

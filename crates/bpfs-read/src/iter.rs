@@ -63,6 +63,28 @@ pub fn current_files(gen: &Generation) -> Result<Vec<ResolvedFile>> {
     Ok(out)
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedSymlink {
+    pub path: PathBuf,
+    /// The link's target, verbatim as stored (may be relative or absolute).
+    pub target: PathBuf,
+    pub target_is_dir: bool,
+}
+
+/// Resolves every symlink in `gen` to its full archive-relative path.
+pub fn current_symlinks(gen: &Generation) -> Result<Vec<ResolvedSymlink>> {
+    let mut out = Vec::with_capacity(gen.symlinks.len());
+    for l in &gen.symlinks {
+        let dir_path = resolve_dir_path(gen, l.dir_idx)?;
+        out.push(ResolvedSymlink {
+            path: dir_path.join(gen.strings.get(l.name_stridx)?),
+            target: PathBuf::from(gen.strings.get(l.target_stridx)?),
+            target_is_dir: l.target_is_dir(),
+        });
+    }
+    Ok(out)
+}
+
 /// Reads one resolved file's bytes into memory.
 pub fn extract_file_bytes<R: Read + Seek>(
     archive: &Archive<R>,
@@ -92,20 +114,84 @@ fn check_relative(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Fails if any directory between `dest` and `rel`'s parent is a symlink, so
+/// nothing is ever written through a link into another location.
+fn check_no_symlink_ancestors(dest: &Path, rel: &Path) -> Result<()> {
+    let mut cur = dest.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for c in parent.components() {
+            cur.push(c);
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(ArchiveError::Format(format!(
+                        "refusing to write {} through the symlink {}",
+                        rel.display(),
+                        cur.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(_) => break, // nothing further down exists yet
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Makes room for a new file or symlink at `path`. Without `overwrite`
+/// anything there is an error; with it, a file or symlink is removed (so a
+/// file is never written through an existing link), but a directory is not.
+fn clear_target(path: &Path, overwrite: bool) -> Result<()> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if !overwrite {
+        return Err(ArchiveError::Format(format!(
+            "{} already exists",
+            path.display()
+        )));
+    }
+    if meta.is_dir() {
+        return Err(ArchiveError::Format(format!(
+            "{} is a directory",
+            path.display()
+        )));
+    }
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_symlink(target: &Path, link: &Path, _target_is_dir: bool) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn create_symlink(target: &Path, link: &Path, target_is_dir: bool) -> std::io::Result<()> {
+    if target_is_dir {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
+
 pub struct ExtractSummary {
     pub files: usize,
+    pub symlinks: usize,
     pub bytes: u64,
 }
 
 const COPY_CHUNK: usize = 1024 * 1024;
 
-/// Writes `files` (resolved from `gen`) under `dest`, streaming each blob.
-/// Fails before writing anything if a target exists and `overwrite` is false.
-/// A file interrupted by an error or cancellation is removed.
+/// Writes `files` and `symlinks` (resolved from `gen`) under `dest`,
+/// streaming each blob. Fails before writing anything if a target exists and
+/// `overwrite` is false. A file interrupted by an error or cancellation is
+/// removed. Symlinks are created after every file, and nothing is written
+/// through an existing symlink.
 pub fn extract_files<R: Read + Seek>(
     archive: &Archive<R>,
     gen: &Generation,
     files: &[ResolvedFile],
+    symlinks: &[ResolvedSymlink],
     dest: &Path,
     overwrite: bool,
     monitor: &dyn Monitor,
@@ -118,11 +204,20 @@ pub fn extract_files<R: Read + Seek>(
             .get(r.file_idx)
             .ok_or(ArchiveError::IndexOutOfBounds("ResolvedFile.file_idx"))?;
         total += gen.blobs[file.blob_idx as usize].raw_size;
-        if !overwrite && dest.join(&r.path).exists() {
-            return Err(ArchiveError::Format(format!(
-                "{} already exists",
-                dest.join(&r.path).display()
-            )));
+    }
+    for l in symlinks {
+        check_relative(&l.path)?;
+    }
+    if !overwrite {
+        let paths = files.iter().map(|r| &r.path);
+        for p in paths.chain(symlinks.iter().map(|l| &l.path)) {
+            let target = dest.join(p);
+            if fs::symlink_metadata(&target).is_ok() {
+                return Err(ArchiveError::Format(format!(
+                    "{} already exists",
+                    target.display()
+                )));
+            }
         }
     }
 
@@ -134,9 +229,11 @@ pub fn extract_files<R: Read + Seek>(
         let entry = &gen.files[r.file_idx];
         let blob = &gen.blobs[entry.blob_idx as usize];
         let out_path = dest.join(&r.path);
+        check_no_symlink_ancestors(dest, &r.path)?;
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
+        clear_target(&out_path, overwrite)?;
 
         let mut copy = || -> Result<()> {
             let mut reader = archive.blob_reader(blob)?;
@@ -179,8 +276,26 @@ pub fn extract_files<R: Read + Seek>(
         }
     }
 
+    for l in symlinks {
+        monitor.checkpoint()?;
+        let link_path = dest.join(&l.path);
+        check_no_symlink_ancestors(dest, &l.path)?;
+        if let Some(parent) = link_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        clear_target(&link_path, overwrite)?;
+        create_symlink(&l.target, &link_path, l.target_is_dir).map_err(|e| {
+            ArchiveError::Format(format!(
+                "{}: could not create symlink to {}: {e}",
+                l.path.display(),
+                l.target.display()
+            ))
+        })?;
+    }
+
     Ok(ExtractSummary {
         files: files.len(),
+        symlinks: symlinks.len(),
         bytes: done,
     })
 }
@@ -208,6 +323,7 @@ mod tests {
             dir,
             true,
             PackOptions {
+                format_version: bpfs_core::constants::VERSION,
                 generation_idx: 0,
                 previous_integrity_hash: [0u8; 32],
                 policy: &policy,
@@ -266,15 +382,34 @@ mod tests {
         let resolved = current_files(gen).unwrap();
 
         let dest = tempdir().unwrap();
-        let summary =
-            extract_files(&archive, gen, &resolved, dest.path(), false, &NoMonitor).unwrap();
+        let summary = extract_files(
+            &archive,
+            gen,
+            &resolved,
+            &[],
+            dest.path(),
+            false,
+            &NoMonitor,
+        )
+        .unwrap();
         assert_eq!(summary.files, 2);
         assert_eq!(summary.bytes, 6);
         assert_eq!(fs::read(dest.path().join("x/y/z.txt")).unwrap(), b"nested");
         assert_eq!(fs::read(dest.path().join("empty.txt")).unwrap(), b"");
 
-        assert!(extract_files(&archive, gen, &resolved, dest.path(), false, &NoMonitor).is_err());
-        assert!(extract_files(&archive, gen, &resolved, dest.path(), true, &NoMonitor).is_ok());
+        assert!(extract_files(
+            &archive,
+            gen,
+            &resolved,
+            &[],
+            dest.path(),
+            false,
+            &NoMonitor
+        )
+        .is_err());
+        assert!(
+            extract_files(&archive, gen, &resolved, &[], dest.path(), true, &NoMonitor).is_ok()
+        );
     }
 
     #[test]
@@ -290,5 +425,161 @@ mod tests {
         let dir = tempdir().unwrap();
         let archive = pack_tree(dir.path());
         assert!(current_files(archive.latest()).unwrap().is_empty());
+    }
+
+    fn extract_all(
+        archive: &Archive<Cursor<Vec<u8>>>,
+        dest: &Path,
+        overwrite: bool,
+    ) -> Result<ExtractSummary> {
+        let gen = archive.latest();
+        let files = current_files(gen)?;
+        let links = current_symlinks(gen)?;
+        extract_files(archive, gen, &files, &links, dest, overwrite, &NoMonitor)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_roundtrip_through_extraction() {
+        use std::os::unix::fs::symlink;
+        let src = tempdir().unwrap();
+        fs::create_dir(src.path().join("sub")).unwrap();
+        fs::write(src.path().join("sub/f.txt"), b"data").unwrap();
+        symlink("sub/f.txt", src.path().join("to_file")).unwrap();
+        symlink("sub", src.path().join("to_dir")).unwrap();
+        symlink("/nonexistent/abs", src.path().join("sub/dangling")).unwrap();
+
+        let archive = pack_tree(src.path());
+        let mut links = current_symlinks(archive.latest()).unwrap();
+        links.sort_by(|a, b| a.path.cmp(&b.path));
+        let summary: Vec<_> = links
+            .iter()
+            .map(|l| {
+                (
+                    l.path.to_str().unwrap(),
+                    l.target.to_str().unwrap(),
+                    l.target_is_dir,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("sub/dangling", "/nonexistent/abs", false),
+                ("to_dir", "sub", true),
+                ("to_file", "sub/f.txt", false),
+            ]
+        );
+
+        let dest = tempdir().unwrap();
+        let s = extract_all(&archive, dest.path(), false).unwrap();
+        assert_eq!((s.files, s.symlinks), (1, 3));
+        for (link, target) in [
+            ("to_file", "sub/f.txt"),
+            ("to_dir", "sub"),
+            ("sub/dangling", "/nonexistent/abs"),
+        ] {
+            let p = dest.path().join(link);
+            assert!(p.symlink_metadata().unwrap().file_type().is_symlink());
+            assert_eq!(fs::read_link(&p).unwrap(), PathBuf::from(target));
+        }
+        assert_eq!(fs::read(dest.path().join("to_file")).unwrap(), b"data");
+
+        // Existing links count as existing entries, and overwrite replaces them.
+        assert!(extract_all(&archive, dest.path(), false).is_err());
+        assert!(extract_all(&archive, dest.path(), true).is_ok());
+        assert_eq!(
+            fs::read_link(dest.path().join("to_dir")).unwrap(),
+            PathBuf::from("sub")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_never_writes_through_existing_symlinks() {
+        use std::os::unix::fs::symlink;
+        let src = tempdir().unwrap();
+        fs::create_dir(src.path().join("d")).unwrap();
+        fs::write(src.path().join("d/f.txt"), b"new").unwrap();
+        fs::write(src.path().join("g.txt"), b"new").unwrap();
+        let archive = pack_tree(src.path());
+
+        let outside = tempdir().unwrap();
+        fs::write(outside.path().join("f.txt"), b"keep").unwrap();
+        fs::write(outside.path().join("g.txt"), b"keep").unwrap();
+
+        // A symlinked parent directory is refused.
+        let dest = tempdir().unwrap();
+        symlink(outside.path(), dest.path().join("d")).unwrap();
+        assert!(extract_all(&archive, dest.path(), true).is_err());
+        assert_eq!(fs::read(outside.path().join("f.txt")).unwrap(), b"keep");
+
+        // A symlink at a file's own path is replaced, not followed.
+        let dest = tempdir().unwrap();
+        symlink(outside.path().join("g.txt"), dest.path().join("g.txt")).unwrap();
+        extract_all(&archive, dest.path(), true).unwrap();
+        assert_eq!(fs::read(outside.path().join("g.txt")).unwrap(), b"keep");
+        assert!(!dest
+            .path()
+            .join("g.txt")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink());
+        assert_eq!(fs::read(dest.path().join("g.txt")).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn appending_to_a_version_2_archive_skips_symlinks() {
+        use std::os::unix::fs::symlink;
+        let src = tempdir().unwrap();
+        fs::write(src.path().join("a.txt"), b"a").unwrap();
+        symlink("a.txt", src.path().join("link")).unwrap();
+
+        let policy = DefaultCompressionPolicy {
+            incompressible_entropy: 96.25,
+        };
+        // A version 2 header followed by a version 2 generation.
+        let mut buf = Vec::new();
+        bpfs_pack::encode::header::write_header(&mut buf, 0).unwrap();
+        buf[4..6].copy_from_slice(&2u16.to_le_bytes());
+        let summary = pack_directory(
+            &mut buf,
+            src.path(),
+            false,
+            PackOptions {
+                format_version: 2,
+                generation_idx: 0,
+                previous_integrity_hash: [0u8; 32],
+                policy: &policy,
+                compression: CompressionType::Zstd,
+                block_size: DATA_BLOCK_SIZE,
+                signing_key: None,
+                existing_blobs: &NoExistingBlobs,
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.symlink_count, 0);
+
+        let archive = read_archive(Cursor::new(buf)).unwrap();
+        assert_eq!(archive.version, 2);
+        assert_eq!(archive.latest().files.len(), 1);
+        assert!(archive.latest().symlinks.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_root_is_backed_up_as_its_target() {
+        let real = tempdir().unwrap();
+        fs::write(real.path().join("a.txt"), b"a").unwrap();
+        let holder = tempdir().unwrap();
+        let link = holder.path().join("root_link");
+        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+
+        let archive = pack_tree(&link);
+        let files = current_files(archive.latest()).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, PathBuf::from("a.txt"));
+        assert!(archive.latest().symlinks.is_empty());
     }
 }

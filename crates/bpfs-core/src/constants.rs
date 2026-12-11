@@ -1,5 +1,11 @@
 pub const MAGIC: [u8; 4] = *b"BPFS";
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
+
+/// Oldest archive version this build can read and append to.
+pub const MIN_VERSION: u16 = 2;
+
+/// First archive version whose generations carry a symlink table.
+pub const SYMLINKS_SINCE_VERSION: u16 = 3;
 
 /// Default uncompressed size of one data section block.
 pub const DATA_BLOCK_SIZE: u32 = 64 * 1024 * 1024;

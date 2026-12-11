@@ -1,7 +1,7 @@
 use crate::io::ReadLeExt;
 use std::io::{self, Read};
 
-use bpfs_core::types::packed::{BlobEntry, DirectoryEntry, FileEntry};
+use bpfs_core::types::packed::{BlobEntry, DirectoryEntry, FileEntry, SymlinkEntry};
 
 pub fn read_blob_entry<R: Read>(r: &mut R) -> io::Result<BlobEntry> {
     Ok(BlobEntry {
@@ -31,10 +31,41 @@ pub fn read_file_entry<R: Read>(r: &mut R) -> io::Result<FileEntry> {
     })
 }
 
+pub fn read_symlink_entry<R: Read>(r: &mut R) -> io::Result<SymlinkEntry> {
+    Ok(SymlinkEntry {
+        dir_idx: r.read_u32_le()?,
+        name_stridx: r.read_u32_le()?,
+        target_stridx: r.read_u32_le()?,
+        flags: r.read_u32_le()?,
+        created_at: r.read_u64_le()?,
+        modified_at: r.read_u64_le()?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bpfs_pack::encode::entries::{write_blob_entry, write_directory_entry, write_file_entry};
+    use bpfs_pack::encode::entries::{
+        write_blob_entry, write_directory_entry, write_file_entry, write_symlink_entry,
+        SYMLINK_ENTRY_SIZE,
+    };
+
+    #[test]
+    fn symlink_entry_roundtrip() {
+        let e = SymlinkEntry {
+            dir_idx: 1,
+            name_stridx: 2,
+            target_stridx: 3,
+            flags: 1,
+            created_at: 555,
+            modified_at: 666,
+        };
+        let mut buf = Vec::new();
+        write_symlink_entry(&mut buf, &e).unwrap();
+        assert_eq!(buf.len(), SYMLINK_ENTRY_SIZE);
+        let got = read_symlink_entry(&mut &buf[..]).unwrap();
+        assert_eq!(e, got);
+    }
 
     #[test]
     fn blob_entry_roundtrip() {

@@ -13,7 +13,8 @@
     bytes_written: number;
     integrity_hash: string;
   };
-  type FileEntry = { path: string; size: number };
+  /** `link_target` is set for symlinks. */
+  type FileEntry = { path: string; size: number; link_target: string | null };
   type VerifyResult = { generations: number; ok: boolean; message: string };
   type View = "backup" | "browse" | "restore";
   type Toast = { id: number; kind: "success" | "error"; text: string };
@@ -397,12 +398,15 @@
                     </div>
                     {#each filtered.slice(0, MAX_ROWS) as f (f.path)}
                       <div class="row">
-                        <span class="name" title={f.path}>
-                          <Icon name="file" size={15} />
+                        <span class="name" title={f.link_target === null ? f.path : `${f.path} → ${f.link_target}`}>
+                          <Icon name={f.link_target === null ? "file" : "link"} size={15} />
                           <span class="dir">{f.path.slice(0, f.path.length - baseName(f.path).length)}</span>
                           <span class="base">{baseName(f.path)}</span>
+                          {#if f.link_target !== null}
+                            <span class="target">→ <bdi>{f.link_target}</bdi></span>
+                          {/if}
                         </span>
-                        <span class="size tabular">{humanBytes(f.size)}</span>
+                        <span class="size tabular">{f.link_target === null ? humanBytes(f.size) : "link"}</span>
                       </div>
                     {/each}
                     {#if filtered.length > MAX_ROWS}
@@ -1247,6 +1251,14 @@
     flex-shrink: 0;
     max-width: 75%;
     overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .name .target {
+    flex-shrink: 2;
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text-3);
     text-overflow: ellipsis;
   }
 

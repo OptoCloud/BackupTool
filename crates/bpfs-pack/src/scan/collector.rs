@@ -85,11 +85,13 @@ impl FileCollector {
                 format!("Entry already added: {:?}", archive_path),
             ));
         }
+        let target_is_dir = symlink_points_to_dir(&fs_path, meta);
         let index = self.symlinks.len();
         self.symlinks.push(SymlinkEntry {
             fs_path,
             archive_path: archive_path.clone(),
             fs_target_path,
+            target_is_dir,
             filetimes: FileTimes::from_metadata(meta),
         });
         self.entries.insert(archive_path);
@@ -121,6 +123,21 @@ impl FileCollector {
         self.entries.insert(archive_path);
         Ok(index)
     }
+}
+
+/// Whether the symlink at `path` (with `symlink_metadata` `meta`) is a
+/// directory link. Windows records this on the link itself, so it is known
+/// even when the target is missing; elsewhere the target is followed, and a
+/// dangling link counts as a file link.
+#[cfg(windows)]
+fn symlink_points_to_dir(_path: &std::path::Path, meta: &Metadata) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+    meta.file_type().is_symlink_dir()
+}
+
+#[cfg(not(windows))]
+fn symlink_points_to_dir(path: &std::path::Path, _meta: &Metadata) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
 
 /// Internal “work item” enum
@@ -342,5 +359,45 @@ mod tests {
             r.unwrap();
         }
         assert_eq!(collector.files.len(), 10);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_recorded_not_followed() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), b"x").unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        symlink("a.txt", dir.path().join("to_file")).unwrap();
+        symlink("sub", dir.path().join("to_dir")).unwrap();
+        symlink("missing", dir.path().join("dangling")).unwrap();
+
+        let mut collector = FileCollector::new();
+        for r in collector.add_path(dir.path().to_path_buf(), PathBuf::new(), false) {
+            r.unwrap();
+        }
+        assert_eq!(collector.files.len(), 1);
+        assert_eq!(collector.directories.len(), 2); // root + sub, not to_dir
+
+        let mut links: Vec<_> = collector
+            .symlinks
+            .iter()
+            .map(|l| {
+                (
+                    l.archive_path.to_str().unwrap(),
+                    l.fs_target_path.to_str().unwrap(),
+                    l.target_is_dir,
+                )
+            })
+            .collect();
+        links.sort();
+        assert_eq!(
+            links,
+            [
+                ("dangling", "missing", false),
+                ("to_dir", "sub", true),
+                ("to_file", "a.txt", false),
+            ]
+        );
     }
 }

@@ -2,10 +2,10 @@ use crate::io::le::WriteLeExt;
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
 
-use bpfs_core::constants::GENERATION_SUFFIX;
+use bpfs_core::constants::{GENERATION_SUFFIX, SYMLINKS_SINCE_VERSION};
 use bpfs_core::signing::sign_integrity_hash;
 use bpfs_core::types::enums::CompressionType;
-use bpfs_core::types::packed::{BlobEntry, DirectoryEntry, FileEntry};
+use bpfs_core::types::packed::{BlobEntry, DirectoryEntry, FileEntry, SymlinkEntry};
 use ed25519_dalek::SigningKey;
 
 use crate::encode::data::SectionEncoder;
@@ -33,12 +33,17 @@ impl SectionSource for Vec<Vec<u8>> {
 }
 
 pub struct GenerationInput<'a> {
+    /// Archive format version, from the archive header. Decides whether the
+    /// symlink table is written.
+    pub version: u16,
     pub created_at: u64,
     pub strings: &'a [&'a str],
     pub blobs: &'a [BlobEntry],
     pub blob_hashes: &'a [[u8; 32]],
     pub dirs: &'a [DirectoryEntry],
     pub files: &'a [FileEntry],
+    /// Must be empty for versions before `SYMLINKS_SINCE_VERSION`.
+    pub symlinks: &'a [SymlinkEntry],
     pub data_sections: &'a [SectionSpec],
     pub block_size: u32,
     pub previous_integrity_hash: [u8; 32],
@@ -59,6 +64,8 @@ pub struct GenerationOutput {
 /// BlobEntry blobs[blob_count]
 /// DirectoryEntry dirs[dir_count]
 /// FileEntry files[file_count]
+/// u32 symlink_count                 // version 3+
+/// SymlinkEntry symlinks[symlink_count] // version 3+
 /// u32 data_section_count
 /// DataSection data_sections[data_section_count]
 /// u8  blob_hashes[blob_count][32]
@@ -90,6 +97,16 @@ pub fn write_generation_with_progress<W: Write>(
         input.blob_hashes.len(),
         "blobs and blob_hashes must be parallel arrays"
     );
+    let has_symlink_table = input.version >= SYMLINKS_SINCE_VERSION;
+    if !has_symlink_table && !input.symlinks.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "archive format version {} cannot store symlinks",
+                input.version
+            ),
+        ));
+    }
 
     let mut out = CountingWriter::new(writer);
     let mut hasher = Sha256::new();
@@ -114,6 +131,12 @@ pub fn write_generation_with_progress<W: Write>(
         }
         for f in input.files {
             entries::write_file_entry(&mut hw, f)?;
+        }
+        if has_symlink_table {
+            hw.write_u32_le(u32::try_from(input.symlinks.len()).unwrap())?;
+            for l in input.symlinks {
+                entries::write_symlink_entry(&mut hw, l)?;
+            }
         }
 
         hw.write_u32_le(u32::try_from(input.data_sections.len()).unwrap())?;
