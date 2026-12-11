@@ -21,15 +21,7 @@ const SMALL_CHUNK: usize = 64 * 1024;
 /// (e.g. on cancellation) aborts the analysis.
 pub type ChunkCallback<'a> = dyn Fn(&Path, u64, u64, u64) -> io::Result<()> + Sync + 'a;
 
-const BUCKET_SIZE: u64 = 64;
-
-/// Perform detailed analysis of a file's contents.
-///
-/// Computes:
-/// - SHA-256 hash of the entire file
-/// - Shannon entropy percentage
-/// - Sampled header bytes (length may be less than `HEADER_SAMPLE_SIZE` for short files)
-/// - MIME-type inference (magic number + extension)
+/// Reads a file once, computing its SHA-256 hash, size and Shannon entropy.
 ///
 /// # Errors
 ///
@@ -91,73 +83,110 @@ pub struct BlobGroup {
 /// Deduplicates a list of files into blobs, returning each blob and the indices
 /// of files (in `files`) that map to it.
 ///
+/// Files are analyzed in parallel, one task per file. The result is
+/// deterministic: blobs appear in the order of their first file (empty files
+/// share one blob, first if any), and each blob's `indices` are ascending.
+///
 /// `on_chunk` is called from several threads as files are analyzed.
 pub fn collect_unique_blobs(
     files: &[FileEntry],
     on_chunk: &ChunkCallback,
 ) -> io::Result<Vec<BlobGroup>> {
-    // 1) Split zero-sized from the rest
-    let (empties, non_empty): (Vec<_>, Vec<_>) = files
-        .iter()
-        .enumerate()
-        .partition(|(_, f)| f.size_hint == 0);
-
-    // 2) Bucket by approximate sizes
-    let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (i, f) in non_empty {
-        buckets
-            .entry(f.size_hint / BUCKET_SIZE)
-            .or_default()
-            .push(i);
-    }
-
-    // 3) Analyze each bucket in parallel -> partial hash->BlobGroup maps
-    let results = buckets
-        .into_par_iter()
-        .map(|(_, idxs)| {
-            let mut local = HashMap::with_capacity(idxs.len());
-            for &i in &idxs {
-                let entry = &files[i];
-                let info = perform_data_analysis(&entry.fs_path, entry.size_hint, on_chunk)
-                    .map_err(|e| {
-                        if e.kind() == io::ErrorKind::Interrupted {
-                            e
-                        } else {
-                            io::Error::new(e.kind(), format!("{}: {e}", entry.fs_path.display()))
-                        }
-                    })?;
-
-                local
-                    .entry(info.hash)
-                    .or_insert_with(|| BlobGroup {
-                        info,
-                        indices: Vec::with_capacity(1),
-                    })
-                    .indices
-                    .push(i);
+    let infos: Vec<Option<BlobInfo>> = files
+        .par_iter()
+        .map(|entry| {
+            if entry.size_hint == 0 {
+                return Ok(None); // grouped below without reading
             }
-            Ok(local)
+            perform_data_analysis(&entry.fs_path, entry.size_hint, on_chunk)
+                .map(Some)
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        e
+                    } else {
+                        io::Error::new(e.kind(), format!("{}: {e}", entry.fs_path.display()))
+                    }
+                })
         })
-        .collect::<Result<Vec<_>, io::Error>>()?;
+        .collect::<io::Result<_>>()?;
 
-    let mut collected: Vec<BlobGroup> = Vec::with_capacity(
-        (if empties.is_empty() { 0 } else { 1 }) + results.iter().map(HashMap::len).sum::<usize>(),
-    );
-
-    // 4) Add an empty blob if needed
+    let mut groups: Vec<BlobGroup> = Vec::new();
+    let empties: Vec<usize> = (0..files.len()).filter(|&i| infos[i].is_none()).collect();
     if !empties.is_empty() {
-        collected.push(BlobGroup {
+        groups.push(BlobGroup {
             info: BlobInfo {
                 hash: EMPTY_HASH,
                 size: 0,
                 entropy: 0.0,
             },
-            indices: empties.into_iter().map(|(i, _)| i).collect(),
+            indices: empties,
         });
     }
+    // A file that was not empty when scanned but is now hashes to
+    // EMPTY_HASH and joins the empty group (index 0) if there is one.
+    let mut group_of_hash: HashMap<[u8; 32], usize> = HashMap::new();
+    if !groups.is_empty() {
+        group_of_hash.insert(EMPTY_HASH, 0);
+    }
+    for (i, info) in infos.into_iter().enumerate() {
+        let Some(info) = info else { continue };
+        let gi = *group_of_hash.entry(info.hash).or_insert_with(|| {
+            groups.push(BlobGroup {
+                info,
+                indices: Vec::with_capacity(1),
+            });
+            groups.len() - 1
+        });
+        groups[gi].indices.push(i);
+    }
+    Ok(groups)
+}
 
-    // consume all of results and extend in one go
-    collected.extend(results.into_iter().flat_map(HashMap::into_values));
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bpfs_core::filetimes::FileTimes;
+    use std::path::PathBuf;
 
-    Ok(collected)
+    fn entries(dir: &Path, contents: &[&[u8]]) -> Vec<FileEntry> {
+        contents
+            .iter()
+            .enumerate()
+            .map(|(i, body)| {
+                let path = dir.join(format!("f{i}"));
+                std::fs::write(&path, body).unwrap();
+                FileEntry {
+                    fs_path: path,
+                    archive_path: PathBuf::from(format!("f{i}")),
+                    size_hint: body.len() as u64,
+                    filetimes: FileTimes {
+                        created: 0,
+                        modified: 0,
+                        accessed: 0,
+                    },
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn groups_identical_content_in_first_seen_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = entries(dir.path(), &[b"bb", b"", b"aa", b"bb", b"", b"aa", b"cc"]);
+        let groups = collect_unique_blobs(&files, &|_, _, _, _| Ok(())).unwrap();
+        let shape: Vec<(usize, Vec<usize>)> = groups
+            .iter()
+            .map(|g| (g.info.size, g.indices.clone()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (0, vec![1, 4]),
+                (2, vec![0, 3]),
+                (2, vec![2, 5]),
+                (2, vec![6]),
+            ]
+        );
+        assert_eq!(groups[0].info.hash, EMPTY_HASH);
+    }
 }

@@ -7,9 +7,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use bpfs_core::signing::{
-    generate_signing_key, signing_key_from_hex, to_hex, verifying_key_from_hex,
-};
+use bpfs_core::signing::{generate_signing_key, signing_key_from_hex, verifying_key_from_hex};
+use bpfs_core::util::to_hex;
 
 fn public_path(private: &Path) -> PathBuf {
     let mut p = private.as_os_str().to_owned();

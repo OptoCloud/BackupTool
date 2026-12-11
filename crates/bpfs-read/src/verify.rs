@@ -10,6 +10,7 @@ use bpfs_core::types::enums::SignatureType;
 use ed25519_dalek::VerifyingKey;
 
 use crate::archive::Archive;
+use crate::generation::Generation;
 use crate::iter::current_files;
 
 const CHUNK: usize = 1024 * 1024;
@@ -61,7 +62,7 @@ pub fn verify_blob_hashes<R: Read + Seek>(
     let total: u64 = archive
         .generations
         .iter()
-        .map(|g| g.owned_blob_bytes())
+        .map(Generation::owned_blob_bytes)
         .sum();
     let mut done = 0u64;
     let mut buf = vec![0u8; CHUNK];
@@ -164,10 +165,11 @@ pub fn verify_deep<R: Read + Seek>(
 mod tests {
     use super::*;
     use crate::archive::read_archive;
-    use bpfs_core::constants::DATA_BLOCK_SIZE;
+    use bpfs_core::append::NoExistingBlobs;
+    use bpfs_core::constants::{DATA_BLOCK_SIZE, ZERO_HASH};
     use bpfs_core::progress::NoMonitor;
     use bpfs_core::types::enums::CompressionType;
-    use bpfs_pack::pack::{pack_directory, NoExistingBlobs, PackOptions};
+    use bpfs_pack::pack::{pack_directory, PackOptions};
     use bpfs_pack::policy::compression::DefaultCompressionPolicy;
     use ed25519_dalek::SigningKey;
     use std::fs;
@@ -175,9 +177,7 @@ mod tests {
     use std::path::Path;
     use tempfile::tempdir;
 
-    const POLICY: DefaultCompressionPolicy = DefaultCompressionPolicy {
-        incompressible_entropy: 96.25,
-    };
+    const POLICY: DefaultCompressionPolicy = DefaultCompressionPolicy::DEFAULT;
 
     fn pack(dir: &Path, key: Option<&SigningKey>) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -188,7 +188,7 @@ mod tests {
             PackOptions {
                 format_version: bpfs_core::constants::VERSION,
                 generation_idx: 0,
-                previous_integrity_hash: [0u8; 32],
+                previous_integrity_hash: ZERO_HASH,
                 policy: &POLICY,
                 compression: CompressionType::Zstd,
                 block_size: DATA_BLOCK_SIZE,

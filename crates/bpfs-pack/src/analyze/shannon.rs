@@ -1,10 +1,11 @@
-use rayon::prelude::*;
-use std::io::{self, Read};
-
+/// Byte histogram for Shannon entropy, fed incrementally.
 pub struct EntropyStream {
     counts: [u64; 256],
     total: u64,
 }
+
+/// Scales bits per byte (0..=8) to a percentage (0..=100).
+const PERCENT_PER_BIT: f64 = 100.0 / 8.0;
 
 impl EntropyStream {
     pub fn new() -> Self {
@@ -14,56 +15,46 @@ impl EntropyStream {
         }
     }
 
-    /// Feed via any `Read` (small files)
-    #[allow(dead_code)]
-    pub fn feed<R: Read>(&mut self, reader: &mut R) -> io::Result<()> {
-        let mut buf = vec![0u8; 8 * 1024 * 1024];
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            self.feed_slice(&buf[..n]);
-        }
-        Ok(())
-    }
-
-    /// Feed from a memory slice (mmap or in-memory buffer)
     pub fn feed_slice(&mut self, data: &[u8]) {
         self.total += data.len() as u64;
-        let partial: Vec<[u64; 256]> = data.par_chunks(1024 * 1024).map(count_chunk).collect();
-        for hist in partial {
-            for (i, &c) in hist.iter().enumerate() {
-                self.counts[i] += c;
-            }
+        for &b in data {
+            self.counts[b as usize] += 1;
         }
     }
 
-    /// Compute Shannon entropy from the accumulated counts.
+    /// Shannon entropy of everything fed so far, as a percentage of the
+    /// 8-bit maximum (0 for constant data, 100 for uniformly random bytes).
     pub fn entropy(&self) -> f64 {
-        let tot = self.total as f64;
-        let sum: f64 = self
+        let total = self.total as f64;
+        let bits: f64 = self
             .counts
             .iter()
             .filter(|&&c| c != 0)
             .map(|&c| {
-                let p = (c as f64) / tot;
+                let p = c as f64 / total;
                 -p * p.log2()
             })
             .sum();
-
-        sum * 12.5
+        bits * PERCENT_PER_BIT
     }
 }
 
-/// Count a single chunk; LLVM will auto-vectorize this.
-#[inline]
-fn count_chunk(chunk: &[u8]) -> [u64; 256] {
-    let mut local = [0u64; 256];
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // If you’re on x86 with AVX2, LLVM will use vector loads here
-    for &b in chunk {
-        local[b as usize] += 1;
+    #[test]
+    fn entropy_extremes() {
+        let mut constant = EntropyStream::new();
+        constant.feed_slice(&[7u8; 4096]);
+        assert_eq!(constant.entropy(), 0.0);
+
+        let mut uniform = EntropyStream::new();
+        let all: Vec<u8> = (0..=255).collect();
+        uniform.feed_slice(&all);
+        uniform.feed_slice(&all);
+        assert!((uniform.entropy() - 100.0).abs() < 1e-9);
+
+        assert_eq!(EntropyStream::new().entropy(), 0.0);
     }
-
-    local
 }

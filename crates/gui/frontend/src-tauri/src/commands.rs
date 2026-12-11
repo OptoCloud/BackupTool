@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -10,12 +9,11 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::State;
 
-use bpfs_core::constants::{DATA_BLOCK_SIZE, VERSION};
+use bpfs_core::append::AppendPoint;
 use bpfs_core::progress::{Monitor, Phase, Progress};
 use bpfs_core::types::enums::CompressionType;
-use bpfs_pack::pack::{
-    pack_into_file, ExistingBlob, ExistingBlobLookup, NoExistingBlobs, PackOptions,
-};
+use bpfs_core::util::{format_bytes, to_hex};
+use bpfs_pack::pack::{pack_into_file, PackOptions};
 use bpfs_pack::policy::compression::DefaultCompressionPolicy;
 use bpfs_pack::scan::exclude::ExcludeRules;
 use bpfs_read::iter::{current_files, current_symlinks, extract_files};
@@ -26,27 +24,8 @@ type ArchiveFile = Archive<BufReader<File>>;
 
 const CANCELLED: &str = "cancelled";
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn map_err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
-}
-
-fn fmt_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut size = n as f64;
-    let mut unit = 0;
-    while size >= 1024.0 && unit < UNITS.len() - 1 {
-        size /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{n} B")
-    } else {
-        format!("{size:.1} {}", UNITS[unit])
-    }
 }
 
 fn open_archive(path: &str, monitor: &dyn Monitor) -> Result<ArchiveFile, String> {
@@ -143,14 +122,14 @@ impl ChannelMonitor {
             Phase::Opening => format!("Opened archive in {secs:.1} s"),
             _ => {
                 let rate = if secs > 0.0 {
-                    format!(", {}/s", fmt_bytes((run.done as f64 / secs) as u64))
+                    format!(", {}/s", format_bytes((run.done as f64 / secs) as u64))
                 } else {
                     String::new()
                 };
                 format!(
                     "{} finished: {} in {secs:.1} s{rate}",
                     phase_label(run.phase),
-                    fmt_bytes(run.done)
+                    format_bytes(run.done)
                 )
             }
         };
@@ -277,13 +256,6 @@ pub fn cancel_task(state: State<'_, TaskState>) {
 // ---------------------------------------------------------------------------
 // Back up
 
-struct BlobIndex(HashMap<[u8; 32], ExistingBlob>);
-impl ExistingBlobLookup for BlobIndex {
-    fn find(&self, hash: &[u8; 32]) -> Option<ExistingBlob> {
-        self.0.get(hash).copied()
-    }
-}
-
 #[derive(Serialize)]
 pub struct PackSummaryDto {
     pub generation_idx: u32,
@@ -335,62 +307,28 @@ fn pack(
         }
     ));
 
-    let (format_version, generation_idx, previous_integrity_hash, existing_blobs): (
-        u16,
-        u32,
-        [u8; 32],
-        Box<dyn ExistingBlobLookup>,
-    ) = if appending {
-        let archive = open_archive(out, monitor)?;
-        let mut map = HashMap::new();
-        for gen in &archive.generations {
-            for (i, b) in gen.blobs.iter().enumerate() {
-                map.entry(gen.blob_hashes[i]).or_insert(ExistingBlob {
-                    generation_idx: b.generation_idx,
-                    section_idx: b.section_idx,
-                    section_blob_idx: b.section_blob_idx,
-                });
-            }
-        }
+    let point = if appending {
+        let point = open_archive(out, monitor)?.append_point();
         monitor.log(&format!(
             "Archive has {} snapshots and {} stored blobs",
-            archive.generations.len(),
-            map.len()
+            point.generation_idx,
+            point.blobs.len()
         ));
-        (
-            archive.version,
-            archive.generations.len() as u32,
-            archive.latest().integrity_hash,
-            Box::new(BlobIndex(map)),
-        )
+        point
     } else {
-        (VERSION, 0, [0u8; 32], Box::new(NoExistingBlobs))
+        AppendPoint::new_archive()
     };
 
-    let policy = DefaultCompressionPolicy {
-        incompressible_entropy: 96.25,
+    let policy = DefaultCompressionPolicy::default();
+    let options = PackOptions {
+        exclude: Some(excludes),
+        ..PackOptions::at(&point, &policy, compression)
     };
-    let summary = pack_into_file(
-        out_path,
-        Path::new(src),
-        appending,
-        PackOptions {
-            format_version,
-            generation_idx,
-            previous_integrity_hash,
-            policy: &policy,
-            compression,
-            block_size: DATA_BLOCK_SIZE,
-            signing_key: None,
-            existing_blobs: existing_blobs.as_ref(),
-            exclude: Some(excludes),
-        },
-        monitor,
-    )
-    .map_err(|e| format!("{e:#}"))?;
+    let summary = pack_into_file(out_path, Path::new(src), appending, options, monitor)
+        .map_err(|e| format!("{e:#}"))?;
 
     Ok(PackSummaryDto {
-        generation_idx,
+        generation_idx: point.generation_idx,
         file_count: summary.file_count,
         dir_count: summary.dir_count,
         blob_count: summary.blob_count,
@@ -508,7 +446,7 @@ pub async fn extract_archive(
         monitor.log(&format!(
             "Restored {} files ({}){}",
             summary.files,
-            fmt_bytes(summary.bytes),
+            format_bytes(summary.bytes),
             match summary.symlinks {
                 0 => String::new(),
                 n => format!(" and {n} symlinks"),

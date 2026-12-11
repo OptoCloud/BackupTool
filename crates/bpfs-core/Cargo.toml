@@ -6,11 +6,10 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow    = "1"
-thiserror = "2"
-filetime = "0.2.26"
 ed25519-dalek = { version = "3", features = ["rand_core"] }
+filetime = "0.2.26"
 rand = "0.10"
+thiserror = "2"
 
 [dev-dependencies]
 tempfile = "3"

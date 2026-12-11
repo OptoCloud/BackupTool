@@ -12,11 +12,11 @@ impl TryFrom<u8> for CompressionType {
     type Error = u8;
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
-            0 => Ok(CompressionType::None),
-            1 => Ok(CompressionType::Lz4),
-            2 => Ok(CompressionType::Zstd),
-            3 => Ok(CompressionType::Brotli),
-            5 => Ok(CompressionType::Lzma),
+            0 => Ok(Self::None),
+            1 => Ok(Self::Lz4),
+            2 => Ok(Self::Zstd),
+            3 => Ok(Self::Brotli),
+            5 => Ok(Self::Lzma),
             other => Err(other),
         }
     }
@@ -38,8 +38,8 @@ impl SectionKind {
 
     pub fn name(self) -> &'static str {
         match self {
-            SectionKind::Stored => "stored",
-            SectionKind::Compressed => "compressed",
+            Self::Stored => "stored",
+            Self::Compressed => "compressed",
         }
     }
 }
@@ -48,8 +48,8 @@ impl TryFrom<u32> for SectionKind {
     type Error = u32;
     fn try_from(value: u32) -> Result<Self, Self::Error> {
         match value {
-            0 => Ok(SectionKind::Stored),
-            1 => Ok(SectionKind::Compressed),
+            0 => Ok(Self::Stored),
+            1 => Ok(Self::Compressed),
             other => Err(other),
         }
     }
@@ -67,8 +67,8 @@ impl TryFrom<u32> for SignatureType {
     type Error = u32;
     fn try_from(value: u32) -> Result<Self, Self::Error> {
         match value {
-            0 => Ok(SignatureType::None),
-            1 => Ok(SignatureType::Ed25519),
+            0 => Ok(Self::None),
+            1 => Ok(Self::Ed25519),
             other => Err(other),
         }
     }

@@ -1,8 +1,10 @@
 use crate::io::ReadLeExt;
+use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
 
-use bpfs_core::constants::{MAGIC, MIN_VERSION, VERSION};
+use bpfs_core::append::{AppendPoint, BlobIndex, ExistingBlob};
+use bpfs_core::constants::{MAGIC, MIN_VERSION, VERSION, ZERO_HASH};
 use bpfs_core::errors::{ArchiveError, Result};
 use bpfs_core::progress::{Monitor, NoMonitor, Phase, Progress};
 use bpfs_core::types::enums::SignatureType;
@@ -77,7 +79,7 @@ pub fn read_archive_with_monitor<R: Read + Seek>(
             .map_err(|_| ArchiveError::Format("too many generations".into()))?;
         let gen = read_generation(&mut reader, idx, version)?;
 
-        let expected_previous = generations.last().map_or([0u8; 32], |g| g.integrity_hash);
+        let expected_previous = generations.last().map_or(ZERO_HASH, |g| g.integrity_hash);
         if gen.previous_integrity_hash != expected_previous {
             return Err(ArchiveError::HashMismatch("generation hash chain"));
         }
@@ -139,6 +141,27 @@ impl<R> Archive<R> {
                         self.generations.len()
                     ))
                 }),
+        }
+    }
+
+    /// What a snapshot appended to this archive continues from, including
+    /// every stored blob so unchanged content is not stored again.
+    pub fn append_point(&self) -> AppendPoint {
+        let mut blobs = HashMap::new();
+        for gen in &self.generations {
+            for (b, hash) in gen.blobs.iter().zip(&gen.blob_hashes) {
+                blobs.entry(*hash).or_insert(ExistingBlob {
+                    generation_idx: b.generation_idx,
+                    section_idx: b.section_idx,
+                    section_blob_idx: b.section_blob_idx,
+                });
+            }
+        }
+        AppendPoint {
+            format_version: self.version,
+            generation_idx: u32::try_from(self.generations.len()).expect("checked when read"),
+            previous_integrity_hash: self.latest().integrity_hash,
+            blobs: BlobIndex(blobs),
         }
     }
 
@@ -272,24 +295,21 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    use bpfs_core::append::NoExistingBlobs;
     use bpfs_core::constants::DATA_BLOCK_SIZE;
     use bpfs_core::types::enums::CompressionType;
-    use bpfs_pack::pack::{
-        pack_directory, ExistingBlob, ExistingBlobLookup, NoExistingBlobs, PackOptions,
-    };
+    use bpfs_pack::pack::{pack_directory, PackOptions};
     use bpfs_pack::policy::compression::DefaultCompressionPolicy;
     use std::fs;
     use tempfile::tempdir;
 
-    const POLICY: DefaultCompressionPolicy = DefaultCompressionPolicy {
-        incompressible_entropy: 96.25,
-    };
+    const POLICY: DefaultCompressionPolicy = DefaultCompressionPolicy::DEFAULT;
 
     fn options() -> PackOptions<'static> {
         PackOptions {
             format_version: bpfs_core::constants::VERSION,
             generation_idx: 0,
-            previous_integrity_hash: [0u8; 32],
+            previous_integrity_hash: ZERO_HASH,
             policy: &POLICY,
             compression: CompressionType::Zstd,
             block_size: DATA_BLOCK_SIZE,
@@ -421,35 +441,18 @@ mod tests {
         fs::write(dir1.path().join("a.txt"), b"shared content").unwrap();
 
         let mut buf = Vec::new();
-        let summary0 = pack_directory(&mut buf, dir1.path(), true, options()).unwrap();
-
-        let archive_gen0 = read_archive(Cursor::new(buf.clone())).unwrap();
-        let gen0 = archive_gen0.latest();
-
-        struct LookupGen0 {
-            hash: [u8; 32],
-            blob: BlobEntry,
-        }
-        impl ExistingBlobLookup for LookupGen0 {
-            fn find(&self, hash: &[u8; 32]) -> Option<ExistingBlob> {
-                (*hash == self.hash).then_some(ExistingBlob {
-                    generation_idx: self.blob.generation_idx,
-                    section_idx: self.blob.section_idx,
-                    section_blob_idx: self.blob.section_blob_idx,
-                })
-            }
-        }
-        let lookup = LookupGen0 {
-            hash: gen0.blob_hashes[0],
-            blob: gen0.blobs[0],
-        };
+        pack_directory(&mut buf, dir1.path(), true, options()).unwrap();
+        let point = read_archive(Cursor::new(buf.clone()))
+            .unwrap()
+            .append_point();
+        assert_eq!((point.generation_idx, point.blobs.len()), (1, 1));
 
         let dir2 = tempdir().unwrap();
         fs::write(dir2.path().join("a_again.txt"), b"shared content").unwrap();
         let opts = PackOptions {
-            generation_idx: 1,
-            previous_integrity_hash: summary0.integrity_hash,
-            existing_blobs: &lookup,
+            generation_idx: point.generation_idx,
+            previous_integrity_hash: point.previous_integrity_hash,
+            existing_blobs: &point.blobs,
             ..options()
         };
         let summary1 = pack_directory(&mut buf, dir2.path(), false, opts).unwrap();

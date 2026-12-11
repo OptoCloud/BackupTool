@@ -21,19 +21,24 @@ fn to_archive_time(ft: FileTime) -> i64 {
     (secs * 10_000_000) + ((nsec / 100) as i64)
 }
 
+/// `t` as archive time: 100-nanosecond intervals since the UNIX epoch
+/// (negative before it).
+pub fn archive_time(t: SystemTime) -> i64 {
+    to_archive_time(FileTime::from(t))
+}
+
+/// The current time as archive time.
+pub fn now_archive_time() -> u64 {
+    archive_time(SystemTime::now()).max(0) as u64
+}
+
 /// Convert a `Metadata` timestamp result to archive time, or `None` if the
 /// platform or filesystem does not provide it.
 fn system_time_to_archive(t: io::Result<SystemTime>) -> Option<i64> {
-    t.ok().map(|t| to_archive_time(FileTime::from(t)))
+    t.ok().map(archive_time)
 }
 
 impl FileTimes {
-    pub fn merge_max(&mut self, other: &FileTimes) {
-        self.created = self.created.max(other.created);
-        self.modified = self.modified.max(other.modified);
-        self.accessed = self.accessed.max(other.accessed);
-    }
-
     pub fn from_metadata(meta: &Metadata) -> Self {
         let modified = system_time_to_archive(meta.modified()).unwrap_or(0);
         let accessed = system_time_to_archive(meta.accessed()).unwrap_or(modified);
@@ -82,50 +87,23 @@ mod tests {
     }
 
     #[test]
+    fn system_times_convert_including_before_the_epoch() {
+        use std::time::{Duration, UNIX_EPOCH};
+        assert_eq!(
+            archive_time(UNIX_EPOCH + Duration::from_millis(1500)),
+            15_000_000
+        );
+        assert_eq!(
+            archive_time(UNIX_EPOCH - Duration::from_secs(1)),
+            -10_000_000
+        );
+        assert!(now_archive_time() > 17_000_000_000_000_000); // after 2023
+    }
+
+    #[test]
     fn archive_time_negative_timestamp() {
         let ft = FileTime::from_unix_time(-1, 0);
         assert_eq!(super::to_archive_time(ft), -10_000_000);
-    }
-
-    /* ------------------------------------------------------------
-     * FileTimes::merge_max
-     * ------------------------------------------------------------ */
-
-    #[test]
-    fn merge_max_basic() {
-        let mut a = FileTimes {
-            created: 10,
-            modified: 20,
-            accessed: 30,
-        };
-
-        let b = FileTimes {
-            created: 15,
-            modified: 5,
-            accessed: 40,
-        };
-
-        a.merge_max(&b);
-
-        assert_eq!(a.created, 15);
-        assert_eq!(a.modified, 20);
-        assert_eq!(a.accessed, 40);
-    }
-
-    #[test]
-    fn merge_max_idempotent() {
-        let mut a = FileTimes {
-            created: 42,
-            modified: 42,
-            accessed: 42,
-        };
-
-        let b = a;
-        a.merge_max(&b);
-
-        assert_eq!(a.created, 42);
-        assert_eq!(a.modified, 42);
-        assert_eq!(a.accessed, 42);
     }
 
     /* ------------------------------------------------------------

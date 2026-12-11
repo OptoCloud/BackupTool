@@ -7,8 +7,10 @@
 /// compress well together are grouped early; already-compressed/binary blobs
 /// (which mostly end up in the `Stored` section anyway) sort last.
 pub fn extension_category(ext: &str) -> u8 {
-    let ext = ext.to_ascii_lowercase();
-    match ext.as_str() {
+    if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+        return extension_category(&ext.to_ascii_lowercase());
+    }
+    match ext {
         "txt" | "md" | "csv" | "log" | "ini" | "cfg" | "conf" | "toml" | "yaml" | "yml" => 0,
         "json" | "xml" | "html" | "htm" | "css" | "svg" => 1,
         "c" | "h" | "cpp" | "hpp" | "cc" | "rs" | "py" | "js" | "ts" | "java" | "cs" | "go"
@@ -22,7 +24,8 @@ pub fn extension_category(ext: &str) -> u8 {
 /// category first, then extension, then smallest-first keeps small text-like
 /// files (which dominate typical repos) contiguous.
 pub fn sort_key(ext: &str, size: u64) -> (u8, String, u64) {
-    (extension_category(ext), ext.to_ascii_lowercase(), size)
+    let ext = ext.to_ascii_lowercase();
+    (extension_category(&ext), ext, size)
 }
 
 #[cfg(test)]

@@ -8,19 +8,24 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
 
-use bpfs_core::constants::{MIN_VERSION, RAW_NAMES_SINCE_VERSION, SYMLINKS_SINCE_VERSION, VERSION};
+use bpfs_core::append::{AppendPoint, ExistingBlob, ExistingBlobLookup};
+use bpfs_core::constants::{
+    DATA_BLOCK_SIZE, MIN_VERSION, RAW_NAMES_SINCE_VERSION, SYMLINKS_SINCE_VERSION, VERSION,
+};
+use bpfs_core::filetimes::now_archive_time;
 use bpfs_core::progress::{Item, Monitor, NoMonitor, Phase, Progress};
+use bpfs_core::sort::sort_key;
 use bpfs_core::strings::os_to_bytes;
 use bpfs_core::types::enums::{CompressionType, SectionKind};
 use bpfs_core::types::packed::{
     BlobEntry, DirectoryEntry, FileEntry, SymlinkEntry, NO_PARENT, SYMLINK_TARGET_IS_DIR,
 };
+use bpfs_core::util::format_bytes;
 
 use crate::analyze::blob::{collect_unique_blobs, BlobGroup};
 use crate::encode::generation::{
@@ -32,27 +37,6 @@ use crate::policy::CompressionPolicy;
 use crate::scan::collector::FileCollector;
 use crate::scan::exclude::ExcludeRules;
 use crate::scan::types::FileEntry as ScannedFile;
-
-/// A blob already known to exist in some earlier generation of the archive
-/// being appended to.
-#[derive(Clone, Copy, Debug)]
-pub struct ExistingBlob {
-    pub generation_idx: u32,
-    pub section_idx: u32,
-    pub section_blob_idx: u32,
-}
-
-pub trait ExistingBlobLookup {
-    fn find(&self, hash: &[u8; 32]) -> Option<ExistingBlob>;
-}
-
-/// No prior generations: every blob is new. Used when creating a fresh archive.
-pub struct NoExistingBlobs;
-impl ExistingBlobLookup for NoExistingBlobs {
-    fn find(&self, _hash: &[u8; 32]) -> Option<ExistingBlob> {
-        None
-    }
-}
 
 pub struct PackOptions<'a> {
     /// Format version of the archive being written: `VERSION` for a new
@@ -73,6 +57,29 @@ pub struct PackOptions<'a> {
     pub exclude: Option<&'a ExcludeRules>,
 }
 
+impl<'a> PackOptions<'a> {
+    /// Options for a snapshot continuing from `point` (an existing archive's
+    /// `append_point()`, or `AppendPoint::new_archive()`), with the default
+    /// block size, no signature and no excludes.
+    pub fn at(
+        point: &'a AppendPoint,
+        policy: &'a dyn CompressionPolicy,
+        compression: CompressionType,
+    ) -> Self {
+        Self {
+            format_version: point.format_version,
+            generation_idx: point.generation_idx,
+            previous_integrity_hash: point.previous_integrity_hash,
+            policy,
+            compression,
+            block_size: DATA_BLOCK_SIZE,
+            signing_key: None,
+            existing_blobs: &point.blobs,
+            exclude: None,
+        }
+    }
+}
+
 pub struct PackSummary {
     pub integrity_hash: [u8; 32],
     pub file_count: usize,
@@ -81,14 +88,6 @@ pub struct PackSummary {
     pub blob_count: usize,
     pub new_blob_bytes: u64,
     pub bytes_written: usize,
-}
-
-fn now_archive_time() -> u64 {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    // 100-nanosecond intervals since UNIX epoch, matching FileTimes.
-    dur.as_secs() * 10_000_000 + (dur.subsec_nanos() / 100) as u64
 }
 
 fn extension_of(path: &Path) -> String {
@@ -115,21 +114,6 @@ fn encode_name<'a>(name: &'a OsStr, fs_path: &Path, format_version: u16) -> Resu
 /// The last component of an archive path (empty for the root).
 fn base_name(path: &Path) -> &OsStr {
     path.file_name().unwrap_or_default()
-}
-
-pub(crate) fn fmt_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut size = n as f64;
-    let mut unit = 0;
-    while size >= 1024.0 && unit < UNITS.len() - 1 {
-        size /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{n} B")
-    } else {
-        format!("{size:.1} {}", UNITS[unit])
-    }
 }
 
 /// Scans `root` and writes one full `Generation` snapshot of it.
@@ -195,7 +179,7 @@ pub fn pack_directory_with_monitor<W: Write>(
             done,
             total: 0,
             item: None,
-        })
+        });
     };
     report_scan(0);
     for step in collector.add_path(root.to_path_buf(), PathBuf::new(), false) {
@@ -209,7 +193,7 @@ pub fn pack_directory_with_monitor<W: Write>(
         "Found {} files in {} folders ({}){}",
         collector.files.len(),
         collector.directories.len(),
-        fmt_bytes(source_bytes),
+        format_bytes(source_bytes),
         match collector.symlinks.len() {
             0 => String::new(),
             n => format!(", {n} symlinks"),
@@ -247,11 +231,11 @@ pub fn pack_directory_with_monitor<W: Write>(
         collector.files.len() - groups.len()
     ));
 
-    // file index -> which group (== eventual blob_idx) it belongs to
-    let mut file_to_group: HashMap<usize, usize> = HashMap::new();
+    // Each group becomes one blob; blob_of_file[file index] = blob index.
+    let mut blob_of_file = vec![0u32; collector.files.len()];
     for (gi, g) in groups.iter().enumerate() {
         for &fi in &g.indices {
-            file_to_group.insert(fi, gi);
+            blob_of_file[fi] = gi as u32;
         }
     }
 
@@ -260,8 +244,7 @@ pub fn pack_directory_with_monitor<W: Write>(
         Existing(ExistingBlob),
         New {
             section: SectionKind,
-            sort_ext: String,
-            sort_size: u64,
+            sort_key: (u8, String, u64),
         },
     }
 
@@ -291,16 +274,15 @@ pub fn pack_directory_with_monitor<W: Write>(
         section_bytes[section as usize] += g.info.size as u64;
         resolved.push(Resolved::New {
             section,
-            sort_ext: ext,
-            sort_size: g.info.size as u64,
+            sort_key: sort_key(&ext, g.info.size as u64),
         });
     }
     monitor.log(&format!(
         "{} new ({}: {} to compress, {} stored as-is), {} already in archive",
         groups.len() - reused,
-        fmt_bytes(new_blob_bytes),
-        fmt_bytes(section_bytes[SectionKind::Compressed as usize]),
-        fmt_bytes(section_bytes[SectionKind::Stored as usize]),
+        format_bytes(new_blob_bytes),
+        format_bytes(section_bytes[SectionKind::Compressed as usize]),
+        format_bytes(section_bytes[SectionKind::Stored as usize]),
         reused
     ));
 
@@ -311,22 +293,19 @@ pub fn pack_directory_with_monitor<W: Write>(
             new_order[*section as usize].push(gi);
         }
     }
+    let key_of = |gi: usize| match &resolved[gi] {
+        Resolved::New { sort_key, .. } => sort_key,
+        Resolved::Existing(_) => unreachable!("only new blobs are ordered"),
+    };
     for bucket in &mut new_order {
-        bucket.sort_by_key(|&gi| match &resolved[gi] {
-            Resolved::New {
-                sort_ext,
-                sort_size,
-                ..
-            } => bpfs_core::sort::sort_key(sort_ext, *sort_size),
-            Resolved::Existing(_) => unreachable!(),
-        });
+        bucket.sort_by(|&a, &b| key_of(a).cmp(key_of(b))); // stable
     }
 
     // 5) Record each new blob's position within its section.
-    let mut section_blob_idx: HashMap<usize, u32> = HashMap::new();
+    let mut section_blob_idx = vec![0u32; groups.len()];
     for order in &new_order {
         for (pos, &gi) in order.iter().enumerate() {
-            section_blob_idx.insert(gi, pos as u32);
+            section_blob_idx[gi] = pos as u32;
         }
     }
 
@@ -359,28 +338,22 @@ pub fn pack_directory_with_monitor<W: Write>(
         dir_index_of.insert(d.archive_path.clone(), idx as u32);
     }
 
-    // 8) Files.
-    let mut files = Vec::with_capacity(collector.files.len());
-    for (fi, f) in collector.files.iter().enumerate() {
-        let dir_idx = f
-            .archive_path
-            .parent()
+    let parent_dir_of = |path: &Path| {
+        path.parent()
             .and_then(|p| dir_index_of.get(p))
             .copied()
-            .with_context(|| {
-                format!(
-                    "no parent directory recorded for {}",
-                    f.archive_path.display()
-                )
-            })?;
+            .with_context(|| format!("no parent directory recorded for {}", path.display()))
+    };
+
+    // 8) Files.
+    let mut files = Vec::with_capacity(collector.files.len());
+    for (f, &blob_idx) in collector.files.iter().zip(&blob_of_file) {
+        let dir_idx = parent_dir_of(&f.archive_path)?;
         let name = encode_name(
             base_name(&f.archive_path),
             &f.fs_path,
             options.format_version,
         )?;
-        let blob_idx = *file_to_group
-            .get(&fi)
-            .expect("every scanned file belongs to a blob group") as u32;
         files.push(FileEntry {
             blob_idx,
             dir_idx,
@@ -403,17 +376,7 @@ pub fn pack_directory_with_monitor<W: Write>(
         }
     } else {
         for l in &collector.symlinks {
-            let dir_idx = l
-                .archive_path
-                .parent()
-                .and_then(|p| dir_index_of.get(p))
-                .copied()
-                .with_context(|| {
-                    format!(
-                        "no parent directory recorded for {}",
-                        l.archive_path.display()
-                    )
-                })?;
+            let dir_idx = parent_dir_of(&l.archive_path)?;
             let name = encode_name(
                 base_name(&l.archive_path),
                 &l.fs_path,
@@ -454,7 +417,7 @@ pub fn pack_directory_with_monitor<W: Write>(
                 raw_size: g.info.size as u64,
                 generation_idx: options.generation_idx,
                 section_idx: *section as u32,
-                section_blob_idx: *section_blob_idx.get(&gi).expect("assigned above"),
+                section_blob_idx: section_blob_idx[gi],
             },
         };
         blobs.push(entry);
@@ -514,8 +477,8 @@ pub fn pack_directory_with_monitor<W: Write>(
     monitor.log(&format!(
         "Wrote snapshot #{}: {} on disk for {} of new data",
         options.generation_idx + 1,
-        fmt_bytes(output.bytes_written as u64),
-        fmt_bytes(new_blob_bytes)
+        format_bytes(output.bytes_written as u64),
+        format_bytes(new_blob_bytes)
     ));
 
     Ok(PackSummary {
@@ -588,7 +551,7 @@ impl SectionSource for FileSections<'_> {
             let group = &self.groups[gi];
             let path = &self.files[group.indices[0]].fs_path;
             let expected = group.info.size as u64;
-            *self.state.item_path.lock().unwrap() = path.clone();
+            self.state.item_path.lock().unwrap().clone_from(path);
             self.state.item_done.store(0, Ordering::Relaxed);
             self.state.item_total.store(expected, Ordering::Relaxed);
 
@@ -703,22 +666,21 @@ pub fn pack_into_file(
 mod tests {
     use super::*;
     use crate::policy::compression::DefaultCompressionPolicy;
-    use bpfs_core::constants::DATA_BLOCK_SIZE;
+    use bpfs_core::append::NoExistingBlobs;
+    use bpfs_core::constants::{DATA_BLOCK_SIZE, ZERO_HASH};
     use std::fs;
     use std::sync::atomic::AtomicBool;
     use tempfile::tempdir;
 
     fn default_policy() -> DefaultCompressionPolicy {
-        DefaultCompressionPolicy {
-            incompressible_entropy: 96.25,
-        }
+        DefaultCompressionPolicy::default()
     }
 
     fn options(policy: &DefaultCompressionPolicy) -> PackOptions<'_> {
         PackOptions {
             format_version: bpfs_core::constants::VERSION,
             generation_idx: 0,
-            previous_integrity_hash: [0u8; 32],
+            previous_integrity_hash: ZERO_HASH,
             policy,
             compression: CompressionType::Zstd,
             block_size: DATA_BLOCK_SIZE,

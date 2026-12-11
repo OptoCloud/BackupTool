@@ -1,7 +1,12 @@
 use crate::scan::exclude::ExcludeRules;
 use crate::scan::types::{DirectoryEntry, FileEntry, SymlinkEntry};
 use bpfs_core::filetimes::FileTimes;
-use std::{collections::HashSet, fs::Metadata, io, path::PathBuf};
+use std::{
+    collections::HashSet,
+    fs::Metadata,
+    io,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone)]
 pub struct FileCollector {
@@ -38,16 +43,15 @@ impl FileCollector {
         self.excludes = rules;
     }
 
-    /// Returns an iterator which, *each time it finishes
-    /// crawling a directory*, yields `Ok(total_files_so_far)`,
-    /// or `Err(e)` if a filesystem error occurred.
+    /// Walks `fs_path`, recording everything under `archive_path`. The
+    /// returned iterator does the work: it yields `Ok(entries so far)` after
+    /// each directory is read, or the first filesystem error.
     pub fn add_path(
         &mut self,
         fs_path: PathBuf,
         archive_path: PathBuf,
         dereference_symlinks: bool,
     ) -> FileCollectorIter<'_> {
-        // initial task is “visit this src→dst at depth 0”
         let tasks = vec![Task::Entry {
             fs_path,
             archive_path,
@@ -60,28 +64,32 @@ impl FileCollector {
         }
     }
 
-    // unchanged synchronous helpers, now used by the iterator:
+    /// Records `archive_path` as taken, or fails if an entry already has it.
+    fn claim(&mut self, archive_path: &Path) -> io::Result<()> {
+        if self.entries.insert(archive_path.to_path_buf()) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("entry already added: {}", archive_path.display()),
+            ))
+        }
+    }
+
     fn add_file_entry(
         &mut self,
         fs_path: PathBuf,
         archive_path: PathBuf,
         meta: &Metadata,
-    ) -> io::Result<usize> {
-        if self.entries.contains(&archive_path) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("Entry already added: {:?}", archive_path),
-            ));
-        }
-        let index = self.files.len();
+    ) -> io::Result<()> {
+        self.claim(&archive_path)?;
         self.files.push(FileEntry {
             fs_path,
-            archive_path: archive_path.clone(),
+            archive_path,
             size_hint: meta.len(),
             filetimes: FileTimes::from_metadata(meta),
         });
-        self.entries.insert(archive_path);
-        Ok(index)
+        Ok(())
     }
 
     fn add_symlink_entry(
@@ -90,24 +98,16 @@ impl FileCollector {
         archive_path: PathBuf,
         fs_target_path: PathBuf,
         meta: &Metadata,
-    ) -> io::Result<usize> {
-        if self.entries.contains(&archive_path) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("Entry already added: {:?}", archive_path),
-            ));
-        }
-        let target_is_dir = symlink_points_to_dir(&fs_path, meta);
-        let index = self.symlinks.len();
+    ) -> io::Result<()> {
+        self.claim(&archive_path)?;
         self.symlinks.push(SymlinkEntry {
+            target_is_dir: symlink_points_to_dir(&fs_path, meta),
             fs_path,
-            archive_path: archive_path.clone(),
+            archive_path,
             fs_target_path,
-            target_is_dir,
             filetimes: FileTimes::from_metadata(meta),
         });
-        self.entries.insert(archive_path);
-        Ok(index)
+        Ok(())
     }
 
     fn add_directory_entry(
@@ -115,25 +115,14 @@ impl FileCollector {
         fs_path: PathBuf,
         archive_path: PathBuf,
         meta: &Metadata,
-    ) -> io::Result<usize> {
-        if self.entries.contains(&archive_path) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("Entry already added: {:?}", archive_path),
-            ));
-        }
-
-        let index = self.directories.len();
+    ) -> io::Result<()> {
+        self.claim(&archive_path)?;
         self.directories.push(DirectoryEntry {
             fs_path,
-            archive_path: archive_path.clone(),
+            archive_path,
             filetimes: FileTimes::from_metadata(meta),
         });
-
-        // `false` here just means "not a symlink" (same as files). If you want to
-        // distinguish dirs too, replace the bool with an enum.
-        self.entries.insert(archive_path);
-        Ok(index)
+        Ok(())
     }
 }
 
@@ -142,17 +131,20 @@ impl FileCollector {
 /// even when the target is missing; elsewhere the target is followed, and a
 /// dangling link counts as a file link.
 #[cfg(windows)]
-fn symlink_points_to_dir(_path: &std::path::Path, meta: &Metadata) -> bool {
+fn symlink_points_to_dir(_path: &Path, meta: &Metadata) -> bool {
     use std::os::windows::fs::FileTypeExt;
     meta.file_type().is_symlink_dir()
 }
 
 #[cfg(not(windows))]
-fn symlink_points_to_dir(path: &std::path::Path, _meta: &Metadata) -> bool {
+fn symlink_points_to_dir(path: &Path, _meta: &Metadata) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
 
-/// Internal “work item” enum
+/// Symlinks followed in a row before giving up (a loop, most likely).
+const MAX_SYMLINK_DEPTH: u32 = 10;
+
+/// A pending step of the depth-first walk.
 enum Task {
     Entry {
         fs_path: PathBuf,
@@ -160,17 +152,86 @@ enum Task {
         symlink_depth: u32,
         dereference_symlinks: bool,
     },
-    /// Marker that a directory’s children have all been enqueued
+    /// A directory's children have all been enqueued: report progress.
     DirDone,
 }
 
-/// The iterator returned by `FileCollector::add_path`
+/// The iterator returned by `FileCollector::add_path`.
 pub struct FileCollectorIter<'a> {
     collector: &'a mut FileCollector,
     tasks: Vec<Task>,
 }
 
-impl<'a> Iterator for FileCollectorIter<'a> {
+impl FileCollectorIter<'_> {
+    fn visit(
+        &mut self,
+        fs_path: PathBuf,
+        archive_path: PathBuf,
+        symlink_depth: u32,
+        dereference_symlinks: bool,
+    ) -> io::Result<()> {
+        let meta = fs_path.symlink_metadata()?;
+        let file_type = meta.file_type();
+
+        if file_type.is_file() {
+            self.collector.add_file_entry(fs_path, archive_path, &meta)
+        } else if file_type.is_symlink() {
+            let target = fs_path.read_link()?;
+            if !dereference_symlinks {
+                return self
+                    .collector
+                    .add_symlink_entry(fs_path, archive_path, target, &meta);
+            }
+            if symlink_depth >= MAX_SYMLINK_DEPTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("too many levels of symlinks at {}", fs_path.display()),
+                ));
+            }
+            // A relative target is relative to the link's own directory.
+            let fs_path = match fs_path.parent() {
+                Some(dir) if target.is_relative() => dir.join(target),
+                _ => target,
+            };
+            self.tasks.push(Task::Entry {
+                fs_path,
+                archive_path,
+                symlink_depth: symlink_depth + 1,
+                dereference_symlinks,
+            });
+            Ok(())
+        } else if file_type.is_dir() {
+            let children = fs_path.read_dir()?;
+            for entry in children {
+                let entry = entry?;
+                let child = archive_path.join(entry.file_name());
+                // Symlinks count as files, as in git.
+                let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+                if self.collector.excludes.is_excluded(&child, is_dir) {
+                    self.collector.excluded += 1;
+                    continue;
+                }
+                self.tasks.push(Task::Entry {
+                    fs_path: entry.path(),
+                    archive_path: child,
+                    symlink_depth,
+                    dereference_symlinks,
+                });
+            }
+            self.tasks.push(Task::DirDone);
+            self.collector
+                .add_directory_entry(fs_path, archive_path, &meta)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported file type: {}", fs_path.display()),
+            ))
+        }
+    }
+}
+
+impl Iterator for FileCollectorIter<'_> {
+    /// `Ok(entries recorded so far)` each time a directory has been read.
     type Item = io::Result<usize>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -182,101 +243,15 @@ impl<'a> Iterator for FileCollectorIter<'a> {
                     symlink_depth,
                     dereference_symlinks,
                 } => {
-                    // Try to read metadata
-                    let meta = match fs_path.symlink_metadata() {
-                        Err(e) => return Some(Err(e)),
-                        Ok(m) => m,
-                    };
-
-                    if meta.is_file() {
-                        // regular file → record it
-                        if let Err(e) = self.collector.add_file_entry(fs_path, archive_path, &meta)
-                        {
-                            return Some(Err(e));
-                        }
-                    } else if meta.file_type().is_symlink() {
-                        if symlink_depth >= 10 {
-                            return Some(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("Symlink depth exceeded for {:?}", fs_path),
-                            )));
-                        }
-
-                        // resolve symlink
-                        let fs_target_path = match fs_path.read_link() {
-                            Err(e) => return Some(Err(e)),
-                            Ok(path) => path,
-                        };
-
-                        if dereference_symlinks {
-                            self.tasks.push(Task::Entry {
-                                fs_path: fs_target_path,
-                                archive_path,
-                                symlink_depth: symlink_depth + 1,
-                                dereference_symlinks,
-                            });
-                        } else {
-                            // record symlink itself
-                            if let Err(e) = self.collector.add_symlink_entry(
-                                fs_path,
-                                archive_path,
-                                fs_target_path,
-                                &meta,
-                            ) {
-                                return Some(Err(e));
-                            }
-                        }
-                    } else if meta.is_dir() {
-                        // record the directory itself
-                        if let Err(e) = self.collector.add_directory_entry(
-                            fs_path.clone(),
-                            archive_path.clone(),
-                            &meta,
-                        ) {
-                            return Some(Err(e));
-                        }
-
-                        let read = match fs_path.read_dir() {
-                            Err(e) => return Some(Err(e)),
-                            Ok(rd) => rd,
-                        };
-
-                        for entry in read {
-                            match entry {
-                                Err(e) => return Some(Err(e)),
-                                Ok(de) => {
-                                    let child = archive_path.join(de.file_name());
-                                    // Symlinks count as files, as in git.
-                                    let is_dir = de.file_type().is_ok_and(|t| t.is_dir());
-                                    if self.collector.excludes.is_excluded(&child, is_dir) {
-                                        self.collector.excluded += 1;
-                                        continue;
-                                    }
-                                    self.tasks.push(Task::Entry {
-                                        fs_path: de.path(),
-                                        archive_path: child,
-                                        symlink_depth,
-                                        dereference_symlinks,
-                                    });
-                                }
-                            }
-                        }
-
-                        self.tasks.push(Task::DirDone);
-                    } else {
-                        return Some(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("Unsupported file type: {:?}", fs_path),
-                        )));
+                    if let Err(e) =
+                        self.visit(fs_path, archive_path, symlink_depth, dereference_symlinks)
+                    {
+                        return Some(Err(e));
                     }
                 }
-                // A directory was just fully enqueued ⇒ yield progress
-                Task::DirDone => {
-                    return Some(Ok(self.collector.entries.len()));
-                }
+                Task::DirDone => return Some(Ok(self.collector.entries.len())),
             }
         }
-        // No more work
         None
     }
 }
@@ -439,5 +414,27 @@ mod tests {
         assert_eq!(collector.files[0].archive_path, PathBuf::from("keep.txt"));
         assert_eq!(collector.directories.len(), 1); // just the root
         assert_eq!(collector.excluded, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dereferenced_relative_symlinks_resolve_from_the_links_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("real.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink("real.txt", sub.join("link.txt")).unwrap();
+
+        let mut c = FileCollector::new();
+        for step in c.add_path(dir.path().to_path_buf(), PathBuf::new(), true) {
+            step.unwrap();
+        }
+        let mut names: Vec<_> = c.files.iter().map(|f| f.archive_path.clone()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [Path::new("sub/link.txt"), Path::new("sub/real.txt")]
+        );
+        assert!(c.symlinks.is_empty());
     }
 }

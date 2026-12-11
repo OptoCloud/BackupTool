@@ -209,6 +209,7 @@ fn locate_blobs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bpfs_core::constants::ZERO_HASH;
     use bpfs_core::types::enums::CompressionType;
     use bpfs_pack::encode::generation::{write_generation, GenerationInput, SectionSpec};
     use std::io::Cursor;
@@ -288,7 +289,7 @@ mod tests {
             symlinks,
             data_sections: &SECTIONS,
             block_size: 4,
-            previous_integrity_hash: [0u8; 32],
+            previous_integrity_hash: ZERO_HASH,
             signing_key,
         };
         let mut buf = Vec::new();

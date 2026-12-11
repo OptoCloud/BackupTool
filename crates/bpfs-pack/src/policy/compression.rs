@@ -1,7 +1,23 @@
 use super::CompressionPolicy;
 
+/// Compresses blobs unless their extension marks them as already compressed
+/// or their entropy is at or above `incompressible_entropy` (percent).
 pub struct DefaultCompressionPolicy {
     pub incompressible_entropy: f64,
+}
+
+impl DefaultCompressionPolicy {
+    /// Treats data at 96.25% entropy or more (of the 8-bit maximum) as
+    /// compressed or encrypted already.
+    pub const DEFAULT: Self = Self {
+        incompressible_entropy: 96.25,
+    };
+}
+
+impl Default for DefaultCompressionPolicy {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 impl CompressionPolicy for DefaultCompressionPolicy {
     fn should_compress(&self, ext: &str, h: f64) -> bool {
@@ -33,17 +49,13 @@ mod tests {
 
     #[test]
     fn low_entropy_text_is_compressed() {
-        let p = DefaultCompressionPolicy {
-            incompressible_entropy: 96.25,
-        };
+        let p = DefaultCompressionPolicy::default();
         assert!(p.should_compress("txt", 40.0));
     }
 
     #[test]
     fn high_entropy_unknown_extension_is_not_compressed() {
-        let p = DefaultCompressionPolicy {
-            incompressible_entropy: 96.25,
-        };
+        let p = DefaultCompressionPolicy::default();
         assert!(!p.should_compress("bin", 99.9));
     }
 

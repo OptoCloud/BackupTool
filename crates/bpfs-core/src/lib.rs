@@ -1,11 +1,11 @@
+pub mod append;
 pub mod constants;
 pub mod errors;
 pub mod filetimes;
 pub mod progress;
 pub mod signing;
 pub mod sort;
-pub mod string_arena;
 pub mod strings;
 pub mod types;
+pub mod util;
 pub mod validate;
-pub mod version;

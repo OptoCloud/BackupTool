@@ -8,7 +8,7 @@ struct HasherSink<'a> {
     hasher: &'a mut Sha256,
     bytes: Vec<u8>,
 }
-impl<'a> io::Write for HasherSink<'a> {
+impl io::Write for HasherSink<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.hasher.update(buf);
         self.bytes.extend_from_slice(buf);

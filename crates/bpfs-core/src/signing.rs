@@ -9,7 +9,6 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use crate::errors::{ArchiveError, Result};
 
 pub const SIGNATURE_SIZE: usize = 64;
-pub const PUBLIC_KEY_SIZE: usize = 32;
 
 pub fn sign_integrity_hash(key: &SigningKey, integrity_hash: &[u8; 32]) -> [u8; SIGNATURE_SIZE] {
     key.sign(integrity_hash).to_bytes()
@@ -30,10 +29,6 @@ pub fn verify_integrity_hash(
 /// A new random signing key from the operating system's secure RNG.
 pub fn generate_signing_key() -> SigningKey {
     SigningKey::generate(&mut rand::rng())
-}
-
-pub fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Parses exactly 32 bytes of hex, ignoring surrounding whitespace.
@@ -62,6 +57,7 @@ pub fn verifying_key_from_hex(text: &str) -> Result<VerifyingKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::to_hex;
     use ed25519_dalek::SigningKey;
 
     #[test]

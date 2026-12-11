@@ -21,9 +21,9 @@ enum Codec {
 impl From<Codec> for CompressionType {
     fn from(c: Codec) -> Self {
         match c {
-            Codec::Zstd => CompressionType::Zstd,
-            Codec::Brotli => CompressionType::Brotli,
-            Codec::None => CompressionType::None,
+            Codec::Zstd => Self::Zstd,
+            Codec::Brotli => Self::Brotli,
+            Codec::None => Self::None,
         }
     }
 }

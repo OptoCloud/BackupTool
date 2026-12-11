@@ -249,7 +249,7 @@ pub fn extract_files<R: Read + Seek>(
                         done: file_done,
                         total: blob.raw_size,
                     }),
-                })
+                });
             };
             report(done, 0);
             loop {
@@ -304,19 +304,18 @@ pub fn extract_files<R: Read + Seek>(
 mod tests {
     use super::*;
     use crate::archive::read_archive;
-    use bpfs_core::constants::DATA_BLOCK_SIZE;
+    use bpfs_core::append::NoExistingBlobs;
+    use bpfs_core::constants::{DATA_BLOCK_SIZE, ZERO_HASH};
     use bpfs_core::progress::NoMonitor;
     use bpfs_core::types::enums::CompressionType;
-    use bpfs_pack::pack::{pack_directory, NoExistingBlobs, PackOptions};
+    use bpfs_pack::pack::{pack_directory, PackOptions};
     use bpfs_pack::policy::compression::DefaultCompressionPolicy;
     use std::collections::HashSet;
     use std::io::Cursor;
     use tempfile::tempdir;
 
     fn pack_tree(dir: &Path) -> Archive<Cursor<Vec<u8>>> {
-        let policy = DefaultCompressionPolicy {
-            incompressible_entropy: 96.25,
-        };
+        let policy = DefaultCompressionPolicy::default();
         let mut buf = Vec::new();
         pack_directory(
             &mut buf,
@@ -325,7 +324,7 @@ mod tests {
             PackOptions {
                 format_version: bpfs_core::constants::VERSION,
                 generation_idx: 0,
-                previous_integrity_hash: [0u8; 32],
+                previous_integrity_hash: ZERO_HASH,
                 policy: &policy,
                 compression: CompressionType::Zstd,
                 block_size: DATA_BLOCK_SIZE,
@@ -538,9 +537,7 @@ mod tests {
         fs::write(src.path().join("a.txt"), b"a").unwrap();
         symlink("a.txt", src.path().join("link")).unwrap();
 
-        let policy = DefaultCompressionPolicy {
-            incompressible_entropy: 96.25,
-        };
+        let policy = DefaultCompressionPolicy::default();
         // A version 2 header followed by a version 2 generation.
         let mut buf = Vec::new();
         bpfs_pack::encode::header::write_header(&mut buf, 0).unwrap();
@@ -552,7 +549,7 @@ mod tests {
             PackOptions {
                 format_version: 2,
                 generation_idx: 0,
-                previous_integrity_hash: [0u8; 32],
+                previous_integrity_hash: ZERO_HASH,
                 policy: &policy,
                 compression: CompressionType::Zstd,
                 block_size: DATA_BLOCK_SIZE,
@@ -627,9 +624,7 @@ mod tests {
         let Some((src, ..)) = non_utf8_tree() else {
             return;
         };
-        let policy = DefaultCompressionPolicy {
-            incompressible_entropy: 96.25,
-        };
+        let policy = DefaultCompressionPolicy::default();
         let err = pack_directory(
             &mut Vec::new(),
             src.path(),
@@ -637,7 +632,7 @@ mod tests {
             PackOptions {
                 format_version: 2,
                 generation_idx: 0,
-                previous_integrity_hash: [0u8; 32],
+                previous_integrity_hash: ZERO_HASH,
                 policy: &policy,
                 compression: CompressionType::Zstd,
                 block_size: DATA_BLOCK_SIZE,

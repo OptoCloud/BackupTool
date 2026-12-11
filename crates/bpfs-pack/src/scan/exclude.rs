@@ -72,7 +72,7 @@ mod tests {
     use super::*;
 
     fn rules(patterns: &[&str]) -> ExcludeRules {
-        let patterns: Vec<String> = patterns.iter().map(|p| p.to_string()).collect();
+        let patterns: Vec<String> = patterns.iter().map(|&p| p.to_owned()).collect();
         ExcludeRules::new(&patterns, &[]).unwrap()
     }
 

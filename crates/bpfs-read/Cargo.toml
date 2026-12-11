@@ -8,23 +8,12 @@ license.workspace = true
 
 [dependencies]
 bpfs-core = { path = "../bpfs-core" }
-
-anyhow     = "1"
-thiserror  = "2"
-sha2       = "0.11"
+brotli = "9"
 ed25519-dalek = "3"
-
-# Compression backends (match packer)
-brotli     = "9"
-lz4_flex = { version = "0.14", optional = true }
-zstd       = { version = "0.14", default-features = false }
-
-[features]
-default = []
-
-compression-lz4    = ["dep:lz4_flex"]
+sha2 = "0.11"
+zstd = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 bpfs-pack = { path = "../bpfs-pack" }
-tempfile = "3"
 rand = "0.10"
+tempfile = "3"

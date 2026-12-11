@@ -362,7 +362,6 @@ dependencies = [
 name = "bpfs-core"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "ed25519-dalek",
  "filetime",
  "rand",
@@ -378,14 +377,10 @@ dependencies = [
  "bpfs-core",
  "brotli",
  "ed25519-dalek",
- "filetime",
  "ignore",
- "lz4_flex",
  "rayon",
  "sha2",
  "tempfile",
- "thiserror 2.0.21",
- "walkdir",
  "zstd",
 ]
 
@@ -393,16 +388,13 @@ dependencies = [
 name = "bpfs-read"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "bpfs-core",
  "bpfs-pack",
  "brotli",
  "ed25519-dalek",
- "lz4_flex",
  "rand",
  "sha2",
  "tempfile",
- "thiserror 2.0.21",
  "zstd",
 ]
 
@@ -2256,15 +2248,6 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
-name = "lz4_flex"
-version = "0.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
-dependencies = [
- "twox-hash",
-]
 
 [[package]]
 name = "markup5ever"
@@ -4258,12 +4241,6 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
-
-[[package]]
-name = "twox-hash"
-version = "2.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typeid"
