@@ -48,7 +48,7 @@ Versions follow [SemVer](https://semver.org). The automatic bump makes a breakin
    6. merges `master` back into `develop` so the version bump and changelog are not lost.
 5. When the builds are done, open the draft under **Releases**, check the files and edit the notes if needed, then click **Publish release**.
 
-If the workflow fails before the tag is pushed, nothing has changed: fix the cause and run it again. If a build fails after the tag is pushed, re-run the failed jobs from the run page; they attach to the same draft. If the merge back into `develop` conflicts, merge it by hand: `git switch develop && git pull && git merge origin/master`.
+If the workflow fails before the tag is pushed, nothing has changed: fix the cause and run it again. If a build fails after the tag is pushed, re-run the failed jobs from the run page; they attach to the same draft. If the workflow fails after the tag is pushed but before the builds start (for example while creating the draft release), run it again on `master` with **resume** set to the tag (e.g. `v1.2.3`): it skips the version bump and commit, creates or reuses the draft, builds, and merges back into `develop`. If the merge back into `develop` conflicts, merge it by hand: `git switch develop && git pull && git merge origin/master`.
 
 ## Hotfixes
 
