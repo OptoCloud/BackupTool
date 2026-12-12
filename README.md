@@ -92,7 +92,7 @@ SSH signatures use the namespace `bpfs`, so they cannot be mistaken for a git co
 
 ## Contributing and releases
 
-Work happens on the `develop` branch; `master` only holds released code. Commits need a Conventional Commits prefix (`feat:`, `fix:`, ...). See [RELEASING.md](RELEASING.md) for the branch model, commit conventions and how a release is made.
+All work goes to the `master` branch, directly or through a pull request. A release is made by pushing a `vX.Y.Z` tag, which builds every platform and publishes a GitHub release. See [RELEASING.md](RELEASING.md) for the steps.
 
 ## License
 

@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [master, develop]
+    branches: [master]
   pull_request:
-    branches: [master, develop]
+    branches: [master]
 
 permissions:
   contents: read
@@ -17,19 +17,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  commits:
-    name: Commit messages
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Check Conventional Commit prefixes
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-        run: scripts/check-commits.sh "$BASE" "$HEAD"
-
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
@@ -46,7 +33,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-${{ runner.os }}-
       - name: Clippy
         run: cargo clippy --workspace --exclude backuptool --all-targets -- -D warnings
       - name: Test
@@ -65,15 +60,27 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
             libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
-      - uses: pnpm/action-setup@v6
-        with:
-          package_json_file: crates/gui/frontend/package.json
       - uses: actions/setup-node@v7
         with:
           node-version: lts/*
-          cache: pnpm
-          cache-dependency-path: crates/gui/frontend/pnpm-lock.yaml
-      - uses: Swatinem/rust-cache@v2
+      - name: Install pnpm
+        run: |
+          pm=$(jq -r .packageManager package.json)
+          if [[ "$pm" != pnpm@* ]]; then
+            echo "::error::package.json packageManager is '$pm', expected pnpm@<version>"
+            exit 1
+          fi
+          version=${pm#pnpm@}
+          npm install -g "pnpm@${version%%+*}"
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-gui-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-gui-
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - run: pnpm build
