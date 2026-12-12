@@ -10,6 +10,10 @@ on:
         type: choice
         options: [auto, patch, minor, major]
         default: auto
+      resume:
+        description: Finish an earlier run that pushed this tag (e.g. v1.2.3) but failed before the builds. Leave empty for a new release.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -56,7 +60,27 @@ jobs:
 
       - name: Work out the version
         id: version
+        env:
+          RESUME: ${{ inputs.resume }}
         run: |
+          if [[ -n "$RESUME" ]]; then
+            if [[ ! "$RESUME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::resume must be a tag like v1.2.3, not '$RESUME'"
+              exit 1
+            fi
+            if ! git rev-parse -q --verify "refs/tags/$RESUME" >/dev/null; then
+              echo "::error::$RESUME does not exist, so there is nothing to resume. Leave resume empty for a new release."
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$RESUME" HEAD; then
+              echo "::error::$RESUME is not on master"
+              exit 1
+            fi
+            echo "tag=$RESUME" >> "$GITHUB_OUTPUT"
+            echo "version=${RESUME#v}" >> "$GITHUB_OUTPUT"
+            echo "Resuming $RESUME" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [[ "${{ inputs.bump }}" == auto ]]; then
             tag=$(git cliff --bumped-version)
           else
@@ -75,13 +99,21 @@ jobs:
           echo "Releasing $tag" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set version and write changelog
+        if: inputs.resume == ''
         run: |
           scripts/set-version.sh "${{ steps.version.outputs.version }}"
           git cliff --tag "${{ steps.version.outputs.tag }}" --output CHANGELOG.md
           git cliff --tag "${{ steps.version.outputs.tag }}" --unreleased --strip all > "$RUNNER_TEMP/notes.md"
           cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Write release notes for the resumed tag
+        if: inputs.resume != ''
+        run: |
+          git cliff --latest --strip all > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Commit, tag and push
+        if: inputs.resume == ''
         run: |
           tag="${{ steps.version.outputs.tag }}"
           git config user.name "github-actions[bot]"
@@ -96,12 +128,19 @@ jobs:
         id: release
         run: |
           tag="${{ steps.version.outputs.tag }}"
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-            --title "$tag" --notes-file "$RUNNER_TEMP/notes.md"
+          # Reuse a draft an earlier run made for this tag, if there is one.
           id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
-            --jq ".[] | select(.tag_name == \"$tag\") | .id" | head -n1)
-          [[ -n "$id" ]] || { echo "::error::could not find the draft release for $tag"; exit 1; }
+            --jq ".[] | select(.draft and .tag_name == \"$tag\") | .id" | head -n1)
+          if [[ -z "$id" ]]; then
+            # Take the id from the create response: a new draft may not show
+            # up in the release list straight away.
+            id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$tag" -f name="$tag" -F draft=true \
+              -F body=@"$RUNNER_TEMP/notes.md" --jq .id)
+          fi
+          [[ -n "$id" ]] || { echo "::error::could not create the draft release for $tag"; exit 1; }
           echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "Draft release id: $id" >> "$GITHUB_STEP_SUMMARY"
 
   sync-develop:
     name: Merge the release back into develop
