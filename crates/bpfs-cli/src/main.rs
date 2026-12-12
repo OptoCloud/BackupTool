@@ -28,6 +28,14 @@ impl From<Codec> for CompressionType {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Fido2Alg {
+    /// ECDSA P-256 (every FIDO2 key)
+    Ecdsa,
+    /// Ed25519
+    Ed25519,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Back up SRC into the archive OUT (appends a snapshot if OUT exists)
@@ -39,11 +47,12 @@ enum Command {
         /// Compression for compressible files
         #[arg(long, value_enum, default_value_t = Codec::Zstd)]
         compression: Codec,
-        /// Sign the new snapshot with KEY: a key file from `keygen`, an
-        /// OpenSSH private key (also FIDO security keys such as
-        /// id_ed25519_sk), an OpenSSH public key whose private key is in
-        /// ssh-agent, or a PKCS#11 URI (YubiKey PIV, smart cards; see
-        /// `tokens`). A token PIN is asked for, or read from BPFS_PKCS11_PIN
+        /// Sign the new snapshot with KEY: a key file from `keygen`, a
+        /// security key file from `fido2-enroll` (or ssh-keygen -t
+        /// ed25519-sk), an OpenSSH private key, an OpenSSH public key whose
+        /// private key is in ssh-agent, or a PKCS#11 URI (YubiKey PIV, smart
+        /// cards; see `tokens`). A PIN is asked for when needed, or read
+        /// from BPFS_FIDO2_PIN / BPFS_PKCS11_PIN
         #[arg(long, value_name = "KEY")]
         sign_key: Option<String>,
         /// Leave out paths matching this gitignore-style pattern, relative
@@ -62,6 +71,18 @@ enum Command {
     PublicKey {
         #[arg(value_name = "KEY")]
         key: String,
+    },
+    /// Make a new signing key on a FIDO2 security key (YubiKey, SoloKey,
+    /// Nitrokey, ...): writes OUT, which only works together with that
+    /// security key, and OUT.pub. Signing then asks for a touch
+    Fido2Enroll {
+        out: String,
+        /// Kind of key; Ed25519 needs a newer security key
+        #[arg(long, value_enum, default_value_t = Fido2Alg::Ecdsa)]
+        algorithm: Fido2Alg,
+        /// Also require the security key's PIN for every signature
+        #[arg(long)]
+        require_pin: bool,
     },
     /// List the keys on plugged-in PKCS#11 tokens (YubiKey PIV, smart
     /// cards) with the URI to pass to --sign-key
@@ -128,6 +149,18 @@ fn main() -> Result<()> {
         ),
         Command::Keygen { out } => cmd::keys::keygen(&out),
         Command::PublicKey { key } => cmd::keys::print_public_key(&key),
+        Command::Fido2Enroll {
+            out,
+            algorithm,
+            require_pin,
+        } => cmd::keys::fido2_enroll(
+            &out,
+            match algorithm {
+                Fido2Alg::Ecdsa => bpfs_sign::fido2::Fido2Algorithm::EcdsaP256,
+                Fido2Alg::Ed25519 => bpfs_sign::fido2::Fido2Algorithm::Ed25519,
+            },
+            require_pin,
+        ),
         Command::Tokens { module } => cmd::keys::list_tokens(module.as_deref()),
         Command::Snapshots { archive } => cmd::snapshots::run(&archive),
         Command::Ls {

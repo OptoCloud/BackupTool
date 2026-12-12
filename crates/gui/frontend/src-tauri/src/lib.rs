@@ -32,6 +32,19 @@ async fn pick_archive_file(app: tauri::AppHandle, save: bool) -> Option<String> 
     rx.recv().ok().flatten()
 }
 
+/// Picks where to save a new security key file.
+#[tauri::command]
+async fn pick_new_key_file(app: tauri::AppHandle) -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog()
+        .file()
+        .set_file_name("backuptool_sk")
+        .save_file(move |file| {
+            let _ = tx.send(file.map(|f| f.to_string()));
+        });
+    rx.recv().ok().flatten()
+}
+
 /// Picks a signing key file: a bpfs key, an OpenSSH private key or a `.pub`.
 #[tauri::command]
 async fn pick_key_file(app: tauri::AppHandle) -> Option<String> {
@@ -53,7 +66,10 @@ pub fn run() {
             pick_folder,
             pick_archive_file,
             pick_key_file,
+            pick_new_key_file,
             commands::signing_key_info,
+            commands::security_key_setup_info,
+            commands::enroll_security_key,
             commands::list_token_keys,
             commands::pack_archive,
             commands::list_snapshots,

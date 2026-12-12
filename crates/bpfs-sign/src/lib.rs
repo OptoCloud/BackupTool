@@ -2,9 +2,11 @@
 //! in the CLI (`--sign-key`) and the GUI:
 //!
 //! - a **key file** made by `bpfs-cli keygen` (64 hex characters, Ed25519);
-//! - an **OpenSSH private key file**, e.g. `~/.ssh/id_ed25519` or a FIDO
-//!   security key handle such as `~/.ssh/id_ed25519_sk`. Signed with
-//!   `ssh-keygen -Y sign`, which asks for the passphrase or a touch itself;
+//! - a **FIDO2 security key file**, made by `bpfs-cli fido2-enroll` or
+//!   `ssh-keygen -t ed25519-sk` / `ecdsa-sk`. Signed by talking to the
+//!   security key directly (see [`fido2`]), with no vendor software;
+//! - an **OpenSSH private key file**, e.g. `~/.ssh/id_ed25519`. Signed with
+//!   `ssh-keygen -Y sign`, which asks for the passphrase itself;
 //! - an **OpenSSH public key** (a `.pub` file or the `ssh-ed25519 AAAA...`
 //!   line). The matching private key must be loaded in `ssh-agent` (or
 //!   Pageant, 1Password, gpg-agent, ...);
@@ -18,14 +20,16 @@ use std::path::Path;
 use bpfs_core::errors::{ArchiveError, Result};
 use bpfs_core::signing::{signing_key_from_hex, PublicKey, SnapshotSigner};
 
+pub mod fido2;
 pub mod pkcs11;
 pub mod ssh;
 
 /// Settings for opening a signer that are not part of the key string.
 #[derive(Clone, Debug, Default)]
 pub struct SignerOptions {
-    /// PIN for a PKCS#11 token, unless the URI carries `pin-value` or
-    /// `pin-source`.
+    /// PIN for a PKCS#11 token (unless the URI carries `pin-value` or
+    /// `pin-source`), or for a FIDO2 security key where the system does not
+    /// ask for it itself.
     pub pin: Option<String>,
     /// Whether `ssh-keygen` may ask on the terminal (for a key passphrase).
     /// The GUI has no terminal, so it uses an agent or an unencrypted key.
@@ -37,6 +41,9 @@ pub struct SignerOptions {
 pub enum KeyKind {
     /// A `bpfs-cli keygen` Ed25519 key file.
     File,
+    /// An OpenSSH security key file (`ed25519-sk`, `ecdsa-sk`), signed by
+    /// the security key directly.
+    Fido2,
     /// An OpenSSH private key file, signed with `ssh-keygen`.
     SshPrivateKey,
     /// An OpenSSH public key, signed by `ssh-agent`.
@@ -48,7 +55,15 @@ pub enum KeyKind {
 impl KeyKind {
     /// Whether opening this key needs a PIN that is not in the key string.
     pub fn may_need_pin(self, spec: &str) -> bool {
-        self == Self::Pkcs11 && !pkcs11::Pkcs11Uri::parse(spec).is_ok_and(|u| u.has_pin())
+        match self {
+            Self::Pkcs11 => !pkcs11::Pkcs11Uri::parse(spec).is_ok_and(|u| u.has_pin()),
+            Self::Fido2 => {
+                !fido2::system_asks_for_pin()
+                    && fido2::Fido2Signer::from_file(Path::new(spec.trim()), Some(String::new()))
+                        .is_ok_and(|s| s.requires_pin())
+            }
+            _ => false,
+        }
     }
 }
 
@@ -83,7 +98,17 @@ pub fn key_kind(spec: &str) -> Result<KeyKind> {
     if signing_key_from_hex(text).is_ok() {
         Ok(KeyKind::File)
     } else if text.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") {
-        Ok(KeyKind::SshPrivateKey)
+        let security_key = ssh_key::PrivateKey::from_openssh(text).is_ok_and(|k| {
+            matches!(
+                k.algorithm(),
+                ssh_key::Algorithm::SkEd25519 | ssh_key::Algorithm::SkEcdsaSha2NistP256
+            )
+        });
+        Ok(if security_key {
+            KeyKind::Fido2
+        } else {
+            KeyKind::SshPrivateKey
+        })
     } else if ssh::parse_public_key(text).is_some() {
         Ok(KeyKind::SshAgent)
     } else {
@@ -105,6 +130,10 @@ pub fn open_signer(spec: &str, options: &SignerOptions) -> Result<Box<dyn Snapsh
                 .map_err(|e| ArchiveError::InvalidKey(format!("reading {spec}: {e}")))?;
             Box::new(signing_key_from_hex(&text)?)
         }
+        KeyKind::Fido2 => Box::new(fido2::Fido2Signer::from_file(
+            Path::new(spec),
+            options.pin.clone(),
+        )?),
         KeyKind::SshPrivateKey => Box::new(ssh::SshSigner::private_key_file(
             Path::new(spec),
             options.interactive,
@@ -129,7 +158,9 @@ pub fn public_key(spec: &str) -> Result<PublicKey> {
                 signing_key_from_hex(&text)?.verifying_key(),
             ))
         }
-        KeyKind::SshPrivateKey | KeyKind::SshAgent => ssh::public_key_of(spec).map(PublicKey::Ssh),
+        KeyKind::Fido2 | KeyKind::SshPrivateKey | KeyKind::SshAgent => {
+            ssh::public_key_of(spec).map(PublicKey::Ssh)
+        }
         KeyKind::Pkcs11 => pkcs11::public_key(&pkcs11::Pkcs11Uri::parse(spec)?),
     }
 }

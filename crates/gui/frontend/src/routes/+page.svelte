@@ -28,7 +28,7 @@
   type Toast = { id: number; kind: "success" | "error"; text: string };
   type PathAction = { label: string; onclick: () => void };
   type Codec = "zstd" | "brotli" | "none";
-  type SignMode = "none" | "file" | "token";
+  type SignMode = "none" | "file" | "fido2" | "token";
   /** What a signing key is, from `signing_key_info`. */
   type KeyInfo = { kind: string; algorithm: string; publicKey: string; needsPin: boolean };
   type TokenKey = { uri: string; token: string; label: string; algorithm: string };
@@ -48,14 +48,21 @@
   const signModes: { id: SignMode; label: string; hint: string }[] = [
     { id: "none", label: "Don't sign", hint: "Snapshots are not signed" },
     { id: "file", label: "Key file", hint: "bpfs or SSH key, ssh-agent" },
-    { id: "token", label: "Security key", hint: "YubiKey PIV, smart card" },
+    { id: "fido2", label: "Security key", hint: "YubiKey or other FIDO2 key" },
+    { id: "token", label: "Smart card", hint: "PIV, PKCS#11" },
   ];
 
   const MAX_ROWS = 2000;
 
   /** Signing settings are remembered between runs; the PIN never is. */
   const SIGNING_STORAGE = "backuptool.signing";
-  const savedSigning: { mode?: SignMode; keyFile?: string; tokenUri?: string; module?: string } = (() => {
+  const savedSigning: {
+    mode?: SignMode;
+    keyFile?: string;
+    fido2KeyFile?: string;
+    tokenUri?: string;
+    module?: string;
+  } = (() => {
     try {
       return JSON.parse(localStorage.getItem(SIGNING_STORAGE) ?? "{}");
     } catch {
@@ -80,6 +87,15 @@
 
   let signMode = $state<SignMode>(savedSigning.mode ?? "none");
   let signKeyFile = $state(savedSigning.keyFile ?? "");
+  let fido2KeyFile = $state(savedSigning.fido2KeyFile ?? "");
+  let fido2Algorithm = $state<"ecdsa" | "ed25519">("ecdsa");
+  let fido2RequirePin = $state(false);
+  let enrolling = $state(false);
+  /** Whether the system shows its own security key PIN prompt (Windows). */
+  let systemAsksForPin = $state(true);
+  invoke<{ systemAsksForPin: boolean }>("security_key_setup_info")
+    .then((info) => (systemAsksForPin = info.systemAsksForPin))
+    .catch(() => {});
   let tokenUri = $state(savedSigning.tokenUri ?? "");
   let tokenModule = $state(savedSigning.module ?? "");
   let tokenKeys = $state<TokenKey[] | null>(null);
@@ -99,7 +115,7 @@
   let toasts = $state<Toast[]>([]);
   let toastId = 0;
 
-  const busy = $derived(task.running || loadingFiles);
+  const busy = $derived(task.running || loadingFiles || enrolling);
   const current = $derived(views.find((v) => v.id === view)!);
   const archiveName = $derived(baseName(archivePath));
   const filtered = $derived.by(() => {
@@ -108,7 +124,9 @@
     return q ? files.filter((f) => f.path.toLowerCase().includes(q)) : files;
   });
   const totalSize = $derived(files?.reduce((sum, f) => sum + f.size, 0) ?? 0);
-  const signSpec = $derived(signMode === "file" ? signKeyFile : signMode === "token" ? tokenUri : "");
+  const signSpec = $derived(
+    signMode === "file" ? signKeyFile : signMode === "fido2" ? fido2KeyFile : signMode === "token" ? tokenUri : "",
+  );
   const signReady = $derived(
     signMode === "none" || (!!signSpec && !!keyInfo && (!keyInfo.needsPin || pin !== "")),
   );
@@ -116,7 +134,7 @@
   $effect(() => {
     localStorage.setItem(
       SIGNING_STORAGE,
-      JSON.stringify({ mode: signMode, keyFile: signKeyFile, tokenUri, module: tokenModule }),
+      JSON.stringify({ mode: signMode, keyFile: signKeyFile, fido2KeyFile, tokenUri, module: tokenModule }),
     );
   });
 
@@ -210,6 +228,30 @@
   async function pickKeyFile() {
     const picked = await invoke<string | null>("pick_key_file");
     if (picked) signKeyFile = picked;
+  }
+
+  async function pickFido2KeyFile() {
+    const picked = await invoke<string | null>("pick_key_file");
+    if (picked) fido2KeyFile = picked;
+  }
+
+  async function enrollSecurityKey() {
+    const path = await invoke<string | null>("pick_new_key_file");
+    if (!path) return;
+    enrolling = true;
+    try {
+      fido2KeyFile = await invoke<string>("enroll_security_key", {
+        path,
+        algorithm: fido2Algorithm,
+        requirePin: fido2RequirePin,
+        pin: systemAsksForPin ? null : pin,
+      });
+      toast("success", "Security key set up. Snapshots will ask for a touch when they are signed.");
+    } catch (e) {
+      toast("error", `Could not set up the security key: ${e}`);
+    } finally {
+      enrolling = false;
+    }
   }
 
   async function pickVerifyKey() {
@@ -506,8 +548,50 @@
                   ])}
                   <p class="note">
                     A key from <code>bpfs-cli keygen</code>, an OpenSSH private key, or the <code>.pub</code> file of a
-                    key loaded in ssh-agent. FIDO security keys made with <code>ssh-keygen -t ed25519-sk</code> ask for
-                    a touch. Load passphrase-protected keys into ssh-agent and choose their <code>.pub</code> file.
+                    key loaded in ssh-agent. Load passphrase-protected keys into ssh-agent and choose their
+                    <code>.pub</code> file.
+                  </p>
+                </div>
+              {:else if signMode === "fido2"}
+                <div class="sign-detail">
+                  {@render pathField("Key", fido2KeyFile, "Set up a security key, or choose its key file", "key", [
+                    { label: fido2KeyFile ? "Change" : "Choose", onclick: pickFido2KeyFile },
+                    { label: "Set up new", onclick: enrollSecurityKey },
+                  ])}
+                  {#if !systemAsksForPin}
+                    <div class="field">
+                      <label class="field-label" for="fido2-pin">PIN</label>
+                      <input
+                        id="fido2-pin"
+                        class="text-input"
+                        type="password"
+                        autocomplete="off"
+                        placeholder="Only if the security key has a PIN"
+                        disabled={busy || enrolling}
+                        bind:value={pin}
+                      />
+                    </div>
+                  {/if}
+                  <details class="advanced">
+                    <summary>New key settings</summary>
+                    <div class="token-row">
+                      <select class="snapshot-select" aria-label="Key type" bind:value={fido2Algorithm} disabled={busy || enrolling}>
+                        <option value="ecdsa">ECDSA P-256 (every security key)</option>
+                        <option value="ed25519">Ed25519 (newer security keys)</option>
+                      </select>
+                    </div>
+                    <label class="check">
+                      <input type="checkbox" bind:checked={fido2RequirePin} disabled={busy || enrolling} />
+                      Ask for the PIN on every signature, not just a touch
+                    </label>
+                  </details>
+                  {#if enrolling}
+                    <p class="note"><span class="spinner"></span> Touch your security key to make the new key…</p>
+                  {/if}
+                  <p class="note">
+                    Works with a YubiKey or any other FIDO2 security key, with no extra software. <strong>Set up new</strong>
+                    makes a key on the security key and saves a small key file that only works with it; signing asks for a
+                    touch. Keys from <code>ssh-keygen -t ed25519-sk</code> work too.
                   </p>
                 </div>
               {:else if signMode === "token"}
@@ -554,8 +638,8 @@
                     />
                   </details>
                   <p class="note">
-                    Signs with a key on a YubiKey (PIV), Nitrokey or smart card through PKCS#11. Install Yubico PIV Tool
-                    or OpenSC first. Touch the key if it blinks while the snapshot is being signed.
+                    Signs with a PIV key on a YubiKey, Nitrokey or smart card through PKCS#11. Install Yubico PIV Tool or
+                    OpenSC first. Touch the key if it blinks while the snapshot is being signed.
                   </p>
                 </div>
               {/if}

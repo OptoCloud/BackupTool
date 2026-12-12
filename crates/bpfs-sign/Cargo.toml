@@ -7,13 +7,26 @@ license.workspace = true
 
 [dependencies]
 bpfs-core = { path = "../bpfs-core" }
+ciborium = "0.2"
 cryptoki = "0.12"
 ed25519-dalek = "3"
+getrandom = "0.3"
 p256 = { version = "0.14", features = ["ecdsa"] }
 p384 = { version = "0.14", features = ["ecdsa"] }
 sha2 = "0.11"
 ssh-key = { version = "0.7", default-features = false, features = ["std", "ed25519", "p256", "p384"] }
 tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WindowsWebServices",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+anyhow = "1"
+ctap-hid-fido2 = "3.6"
 
 [dev-dependencies]
 rand = "0.10"

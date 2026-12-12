@@ -264,7 +264,7 @@ pub fn cancel_task(state: State<'_, TaskState>) {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SigningKeyDto {
-    /// "file", "sshPrivateKey", "sshAgent" or "pkcs11".
+    /// "file", "fido2", "sshPrivateKey", "sshAgent" or "pkcs11".
     pub kind: &'static str,
     /// e.g. "Ed25519" or "SSH sk-ssh-ed25519@openssh.com".
     pub algorithm: String,
@@ -282,6 +282,7 @@ pub async fn signing_key_info(spec: String) -> Result<SigningKeyDto, String> {
         Ok(SigningKeyDto {
             kind: match kind {
                 KeyKind::File => "file",
+                KeyKind::Fido2 => "fido2",
                 KeyKind::SshPrivateKey => "sshPrivateKey",
                 KeyKind::SshAgent => "sshAgent",
                 KeyKind::Pkcs11 => "pkcs11",
@@ -290,6 +291,60 @@ pub async fn signing_key_info(spec: String) -> Result<SigningKeyDto, String> {
             public_key: public.to_text().trim_end().to_string(),
             needs_pin: kind.may_need_pin(&spec),
         })
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityKeySetupDto {
+    /// Whether the system asks for the security key's PIN itself (Windows).
+    /// If not, the page has to ask for it.
+    pub system_asks_for_pin: bool,
+}
+
+#[tauri::command]
+pub fn security_key_setup_info() -> SecurityKeySetupDto {
+    SecurityKeySetupDto {
+        system_asks_for_pin: bpfs_sign::fido2::system_asks_for_pin(),
+    }
+}
+
+/// Makes a new key on a FIDO2 security key (asking for a touch) and saves
+/// it as `path` and `path.pub`. Returns `path`, to sign with.
+#[tauri::command]
+pub async fn enroll_security_key(
+    path: String,
+    algorithm: String,
+    require_pin: bool,
+    pin: Option<String>,
+) -> Result<String, String> {
+    use bpfs_sign::fido2::{self, EnrollOptions, Fido2Algorithm};
+    tauri::async_runtime::spawn_blocking(move || {
+        let key_path = PathBuf::from(&path);
+        let options = EnrollOptions {
+            algorithm: match algorithm.as_str() {
+                "ed25519" => Fido2Algorithm::Ed25519,
+                _ => Fido2Algorithm::EcdsaP256,
+            },
+            require_pin,
+            pin: pin.filter(|p| !p.is_empty()),
+            comment: key_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        if options.pin.is_none()
+            && !fido2::system_asks_for_pin()
+            && (require_pin || fido2::device_has_pin().map_err(map_err)?)
+        {
+            return Err("Enter the security key's PIN first".to_string());
+        }
+        let key = fido2::enroll(&options).map_err(map_err)?;
+        fido2::write_key_files(&key, &key_path).map_err(map_err)?;
+        Ok(path)
     })
     .await
     .map_err(map_err)?

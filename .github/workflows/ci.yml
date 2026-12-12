@@ -42,11 +42,11 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: cargo-${{ runner.os }}-
-      - name: Install SoftHSM2 for the PKCS#11 signing test
+      - name: Install libudev (FIDO2 signing) and SoftHSM2 (PKCS#11 signing test)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y softhsm2
+          sudo apt-get install -y libudev-dev softhsm2
           echo "BPFS_TEST_SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so" >> "$GITHUB_ENV"
       - name: Clippy
         run: cargo clippy --workspace --exclude backuptool --all-targets -- -D warnings
@@ -65,7 +65,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev \
-            libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
+            libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev libudev-dev
       - uses: actions/setup-node@v7
         with:
           node-version: lts/*

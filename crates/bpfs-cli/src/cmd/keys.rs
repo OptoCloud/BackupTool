@@ -1,7 +1,8 @@
 //! Signing keys. `keygen` writes key files: 64 hex characters plus a
 //! newline. The private key file holds the 32-byte Ed25519 seed; `<file>.pub`
 //! holds the public key. `--sign-key` also takes SSH keys and PKCS#11 URIs
-//! (see `bpfs_sign`).
+//! (see `bpfs_sign`), and
+//! `fido2-enroll` makes a key on a FIDO2 security key.
 
 use anyhow::{Context, Result};
 use std::fs::{self, OpenOptions};
@@ -10,7 +11,8 @@ use std::path::{Path, PathBuf};
 
 use bpfs_core::signing::{generate_signing_key, PublicKey, SnapshotSigner};
 use bpfs_core::util::to_hex;
-use bpfs_sign::SignerOptions;
+use bpfs_sign::fido2::{self, EnrollOptions, Fido2Algorithm};
+use bpfs_sign::{KeyKind, SignerOptions};
 
 fn public_path(private: &Path) -> PathBuf {
     let mut p = private.as_os_str().to_owned();
@@ -56,19 +58,29 @@ pub fn keygen(out: &str) -> Result<()> {
     Ok(())
 }
 
-/// Opens the signer for `--sign-key`: a key file, an SSH key or a PKCS#11
-/// URI. Asks for a token PIN on the terminal unless the URI or
-/// `BPFS_PKCS11_PIN` gives one.
+/// A PIN from the environment variable `env`, or asked for on the terminal.
+fn read_pin(env: &str, prompt: &str) -> Result<String> {
+    match std::env::var(env) {
+        Ok(pin) => Ok(pin),
+        Err(_) => rpassword::prompt_password(prompt).context("reading the PIN"),
+    }
+}
+
+/// Opens the signer for `--sign-key`: a key file, an SSH key, a FIDO2
+/// security key file or a PKCS#11 URI. Asks for a PIN on the terminal when
+/// one is needed, unless the URI, `BPFS_PKCS11_PIN` or `BPFS_FIDO2_PIN`
+/// gives it.
 pub fn open_signer(spec: &str) -> Result<Box<dyn SnapshotSigner + Send>> {
     let mut options = SignerOptions {
         interactive: true,
         ..Default::default()
     };
-    if bpfs_sign::key_kind(spec)?.may_need_pin(spec) {
-        options.pin = match std::env::var("BPFS_PKCS11_PIN") {
-            Ok(pin) => Some(pin),
-            Err(_) => Some(rpassword::prompt_password("Token PIN: ").context("reading the PIN")?),
-        };
+    let kind = bpfs_sign::key_kind(spec)?;
+    if kind.may_need_pin(spec) {
+        options.pin = Some(match kind {
+            KeyKind::Fido2 => read_pin("BPFS_FIDO2_PIN", "Security key PIN: ")?,
+            _ => read_pin("BPFS_PKCS11_PIN", "Token PIN: ")?,
+        });
     }
     bpfs_sign::open_signer(spec, &options)
         .with_context(|| format!("opening signing key {}", bpfs_sign::redact(spec)))
@@ -105,5 +117,38 @@ pub fn list_tokens(module: Option<&Path>) -> Result<()> {
         println!("{} / {} ({})", key.token, key.label, key.algorithm);
         println!("  {}", key.uri);
     }
+    Ok(())
+}
+
+/// Makes a new key on a FIDO2 security key and writes `out` (the key
+/// handle, an OpenSSH `-sk` key file) and `out.pub`.
+pub fn fido2_enroll(out: &str, algorithm: Fido2Algorithm, require_pin: bool) -> Result<()> {
+    let path = Path::new(out);
+    for p in [path.to_path_buf(), public_path(path)] {
+        if p.exists() {
+            anyhow::bail!("{} already exists", p.display());
+        }
+    }
+    let mut options = EnrollOptions {
+        algorithm,
+        require_pin,
+        comment: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        ..Default::default()
+    };
+    if !fido2::system_asks_for_pin() && (require_pin || fido2::device_has_pin()?) {
+        options.pin = Some(read_pin("BPFS_FIDO2_PIN", "Security key PIN: ")?);
+    }
+    eprintln!("Touch your security key to make the new key...");
+    let key = fido2::enroll(&options)?;
+    let public = fido2::write_key_files(&key, path)?;
+    println!(
+        "key file:   {} (use it with --sign-key; it only works with this security key)",
+        path.display()
+    );
+    println!("public key: {}", public.display());
+    println!("{}", key.public_key().to_openssh()?);
     Ok(())
 }
