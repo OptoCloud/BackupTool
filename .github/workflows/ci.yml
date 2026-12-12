@@ -42,6 +42,12 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: cargo-${{ runner.os }}-
+      - name: Install SoftHSM2 for the PKCS#11 signing test
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y softhsm2
+          echo "BPFS_TEST_SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so" >> "$GITHUB_ENV"
       - name: Clippy
         run: cargo clippy --workspace --exclude backuptool --all-targets -- -D warnings
       - name: Test
