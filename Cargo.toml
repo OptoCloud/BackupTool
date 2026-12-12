@@ -10,4 +10,4 @@ resolver = "2"
 [workspace.package]
 authors = ["OptoCloud <contact@optocloud.no>"]
 license = "GPL-3.0-or-later"
-version = "0.1.0"
+version = "1.0.0"

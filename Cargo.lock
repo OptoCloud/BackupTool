@@ -265,7 +265,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "backuptool"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bpfs-core",
  "bpfs-pack",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "bpfs-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "bpfs-core",
@@ -361,7 +361,7 @@ dependencies = [
 
 [[package]]
 name = "bpfs-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ed25519-dalek",
  "filetime",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "bpfs-pack"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "bpfs-core",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "bpfs-read"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bpfs-core",
  "bpfs-pack",
