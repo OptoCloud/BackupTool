@@ -49,6 +49,7 @@ enum SignatureType : u32 {
     None      = 0,
     Ed25519   = 1, // 64-byte Ed25519 signature of integrity_hash
     SshSig    = 2, // OpenSSH SSHSIG blob, namespace "bpfs", message integrity_hash
+                   // (SSH keys and FIDO2 security keys, sk-* algorithms)
     EcdsaP256 = 3, // 64-byte r||s, ECDSA P-256 over SHA-256(integrity_hash)
     EcdsaP384 = 4, // 96-byte r||s, ECDSA P-384 over SHA-384(integrity_hash)
 };
