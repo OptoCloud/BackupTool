@@ -61,6 +61,12 @@ impl TryFrom<u32> for SectionKind {
 pub enum SignatureType {
     None = 0,
     Ed25519 = 1,
+    /// An OpenSSH `SSHSIG` blob: SSH keys, agents and FIDO security keys.
+    SshSig = 2,
+    /// Raw `r || s`, ECDSA P-256 with SHA-256 (PKCS#11 tokens).
+    EcdsaP256 = 3,
+    /// Raw `r || s`, ECDSA P-384 with SHA-384 (PKCS#11 tokens).
+    EcdsaP384 = 4,
 }
 
 impl TryFrom<u32> for SignatureType {
@@ -69,6 +75,9 @@ impl TryFrom<u32> for SignatureType {
         match value {
             0 => Ok(Self::None),
             1 => Ok(Self::Ed25519),
+            2 => Ok(Self::SshSig),
+            3 => Ok(Self::EcdsaP256),
+            4 => Ok(Self::EcdsaP384),
             other => Err(other),
         }
     }

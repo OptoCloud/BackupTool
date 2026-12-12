@@ -26,6 +26,9 @@ pub enum ArchiveError {
     Unsigned(usize),
     #[error("invalid key: {0}")]
     InvalidKey(String),
+    /// Signing failed: the key, agent or security key could not sign.
+    #[error("signing failed: {0}")]
+    Signing(String),
     #[error("Index out of bounds: {0}")]
     IndexOutOfBounds(&'static str),
     #[error("Operation cancelled")]

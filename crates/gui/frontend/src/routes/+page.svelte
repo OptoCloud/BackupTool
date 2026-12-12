@@ -28,6 +28,10 @@
   type Toast = { id: number; kind: "success" | "error"; text: string };
   type PathAction = { label: string; onclick: () => void };
   type Codec = "zstd" | "brotli" | "none";
+  type SignMode = "none" | "file" | "token";
+  /** What a signing key is, from `signing_key_info`. */
+  type KeyInfo = { kind: string; algorithm: string; publicKey: string; needsPin: boolean };
+  type TokenKey = { uri: string; token: string; label: string; algorithm: string };
 
   const views: { id: View; label: string; icon: IconName; hint: string; task: TaskKind }[] = [
     { id: "backup", label: "Back up", icon: "backup", hint: "Save a folder as a new snapshot", task: "backup" },
@@ -41,7 +45,23 @@
     { id: "none", label: "None", hint: "Store everything as-is" },
   ];
 
+  const signModes: { id: SignMode; label: string; hint: string }[] = [
+    { id: "none", label: "Don't sign", hint: "Snapshots are not signed" },
+    { id: "file", label: "Key file", hint: "bpfs or SSH key, ssh-agent" },
+    { id: "token", label: "Security key", hint: "YubiKey PIV, smart card" },
+  ];
+
   const MAX_ROWS = 2000;
+
+  /** Signing settings are remembered between runs; the PIN never is. */
+  const SIGNING_STORAGE = "backuptool.signing";
+  const savedSigning: { mode?: SignMode; keyFile?: string; tokenUri?: string; module?: string } = (() => {
+    try {
+      return JSON.parse(localStorage.getItem(SIGNING_STORAGE) ?? "{}");
+    } catch {
+      return {};
+    }
+  })();
 
   let view = $state<View>("backup");
   let archivePath = $state("");
@@ -57,6 +77,18 @@
   let snapshot = $state<number | null>(null);
   let overwrite = $state(false);
   let deepVerify = $state(false);
+
+  let signMode = $state<SignMode>(savedSigning.mode ?? "none");
+  let signKeyFile = $state(savedSigning.keyFile ?? "");
+  let tokenUri = $state(savedSigning.tokenUri ?? "");
+  let tokenModule = $state(savedSigning.module ?? "");
+  let tokenKeys = $state<TokenKey[] | null>(null);
+  let findingKeys = $state(false);
+  let pin = $state("");
+  let keyInfo = $state<KeyInfo | null>(null);
+  let keyError = $state("");
+  /** Public key (text or file path) that Verify checks signatures against. */
+  let verifyKey = $state("");
 
   let loadingFiles = $state(false);
   let packResult = $state<PackSummary | null>(null);
@@ -76,6 +108,32 @@
     return q ? files.filter((f) => f.path.toLowerCase().includes(q)) : files;
   });
   const totalSize = $derived(files?.reduce((sum, f) => sum + f.size, 0) ?? 0);
+  const signSpec = $derived(signMode === "file" ? signKeyFile : signMode === "token" ? tokenUri : "");
+  const signReady = $derived(
+    signMode === "none" || (!!signSpec && !!keyInfo && (!keyInfo.needsPin || pin !== "")),
+  );
+
+  $effect(() => {
+    localStorage.setItem(
+      SIGNING_STORAGE,
+      JSON.stringify({ mode: signMode, keyFile: signKeyFile, tokenUri, module: tokenModule }),
+    );
+  });
+
+  // Look up the chosen key (and its public key) whenever it changes.
+  $effect(() => {
+    const spec = signSpec;
+    keyInfo = null;
+    keyError = "";
+    if (!spec) return;
+    invoke<KeyInfo>("signing_key_info", { spec })
+      .then((info) => {
+        if (spec === signSpec) keyInfo = info;
+      })
+      .catch((e) => {
+        if (spec === signSpec) keyError = String(e);
+      });
+  });
 
   function baseName(p: string): string {
     return p.split(/[\\/]/).filter(Boolean).pop() ?? "";
@@ -149,6 +207,30 @@
     else destDir = picked;
   }
 
+  async function pickKeyFile() {
+    const picked = await invoke<string | null>("pick_key_file");
+    if (picked) signKeyFile = picked;
+  }
+
+  async function pickVerifyKey() {
+    const picked = await invoke<string | null>("pick_key_file");
+    if (picked) verifyKey = picked;
+  }
+
+  async function findTokenKeys() {
+    findingKeys = true;
+    try {
+      tokenKeys = await invoke<TokenKey[]>("list_token_keys", { module: tokenModule || null });
+      if (tokenKeys.length === 0) toast("error", "No keys found. Is the security key plugged in?");
+      else if (!tokenKeys.some((k) => k.uri === tokenUri)) tokenUri = tokenKeys[0].uri;
+    } catch (e) {
+      tokenKeys = null;
+      toast("error", `Could not list security keys: ${e}`);
+    } finally {
+      findingKeys = false;
+    }
+  }
+
   function selectView(v: View) {
     view = v;
     if (v === "browse" && archivePath && !archiveIsNew && !files) loadFiles();
@@ -161,6 +243,7 @@
       out: archivePath,
       compression: codec,
       exclude: excludeText.split("\n"),
+      signing: signMode === "none" ? null : { key: signSpec, pin: keyInfo?.needsPin ? pin : null },
     });
     if (!summary) {
       if (task.status === "failed") toast("error", "Backup failed. See the log for details.");
@@ -190,7 +273,11 @@
   async function doVerify() {
     const deep = deepVerify;
     verifyResult = null;
-    const result = await task.run<VerifyResult>("verify", "verify_archive", { path: archivePath, deep });
+    const result = await task.run<VerifyResult>("verify", "verify_archive", {
+      path: archivePath,
+      deep,
+      publicKey: verifyKey.trim() || null,
+    });
     if (!result) return;
     verifyResult = result;
     if (result.ok) toast("success", `Archive verified${deep ? " (including contents)" : ""}`);
@@ -394,8 +481,104 @@
                 One pattern per line, in .gitignore style, relative to the source folder. An archive stored inside the source folder is always left out.
               </p>
 
+              <div class="divider"></div>
+
+              <span class="field-label">Signing</span>
+              <div class="segmented" role="radiogroup" aria-label="Signing">
+                {#each signModes as m (m.id)}
+                  <button
+                    role="radio"
+                    aria-checked={signMode === m.id}
+                    class:selected={signMode === m.id}
+                    disabled={busy}
+                    onclick={() => (signMode = m.id)}
+                  >
+                    <span class="segment-label">{m.label}</span>
+                    <span class="segment-hint">{m.hint}</span>
+                  </button>
+                {/each}
+              </div>
+
+              {#if signMode === "file"}
+                <div class="sign-detail">
+                  {@render pathField("Key", signKeyFile, "Choose a key file", "key", [
+                    { label: signKeyFile ? "Change" : "Choose", onclick: pickKeyFile },
+                  ])}
+                  <p class="note">
+                    A key from <code>bpfs-cli keygen</code>, an OpenSSH private key, or the <code>.pub</code> file of a
+                    key loaded in ssh-agent. FIDO security keys made with <code>ssh-keygen -t ed25519-sk</code> ask for
+                    a touch. Load passphrase-protected keys into ssh-agent and choose their <code>.pub</code> file.
+                  </p>
+                </div>
+              {:else if signMode === "token"}
+                <div class="sign-detail">
+                  <div class="field">
+                    <span class="field-label">Key</span>
+                    <div class="token-row">
+                      <select class="snapshot-select" aria-label="Security key" bind:value={tokenUri} disabled={busy || !tokenKeys?.length}>
+                        {#if tokenKeys?.length}
+                          {#each tokenKeys as k (k.uri)}
+                            <option value={k.uri}>{k.token} · {k.label || "unnamed"} · {k.algorithm}</option>
+                          {/each}
+                        {:else if tokenUri}
+                          <option value={tokenUri}>Last used key</option>
+                        {:else}
+                          <option value="">No key chosen</option>
+                        {/if}
+                      </select>
+                      <button class="btn" onclick={findTokenKeys} disabled={busy || findingKeys}>
+                        {#if findingKeys}<span class="spinner"></span>{/if} Find keys
+                      </button>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="pin">PIN</label>
+                    <input
+                      id="pin"
+                      class="text-input"
+                      type="password"
+                      autocomplete="off"
+                      placeholder={keyInfo && !keyInfo.needsPin ? "Given in the key URI" : "Security key PIN"}
+                      disabled={busy || (keyInfo !== null && !keyInfo.needsPin)}
+                      bind:value={pin}
+                    />
+                  </div>
+                  <details class="advanced">
+                    <summary>PKCS#11 module</summary>
+                    <input
+                      class="text-input"
+                      spellcheck="false"
+                      placeholder="Default: Yubico PIV Tool (ykcs11) or OpenSC"
+                      disabled={busy}
+                      bind:value={tokenModule}
+                    />
+                  </details>
+                  <p class="note">
+                    Signs with a key on a YubiKey (PIV), Nitrokey or smart card through PKCS#11. Install Yubico PIV Tool
+                    or OpenSC first. Touch the key if it blinks while the snapshot is being signed.
+                  </p>
+                </div>
+              {/if}
+
+              {#if signMode !== "none"}
+                {#if keyError}
+                  <p class="note error-text">{keyError}</p>
+                {:else if keyInfo}
+                  <div class="hash">
+                    <span class="field-label">Public key · {keyInfo.algorithm}</span>
+                    <div class="hash-row">
+                      <code title={keyInfo.publicKey}>{keyInfo.publicKey}</code>
+                      <button class="btn btn-icon" title="Copy" onclick={() => copy(keyInfo!.publicKey)}>
+                        <Icon name="copy" size={16} />
+                      </button>
+                    </div>
+                    <p class="note">Give this to Verify on the Browse page to check the snapshots' signatures.</p>
+                  </div>
+                {/if}
+              {/if}
+
               <div class="card-footer">
-                <button class="btn btn-primary" onclick={doPack} disabled={busy || !srcDir || !archivePath}>
+                <button class="btn btn-primary" onclick={doPack} disabled={busy || !srcDir || !archivePath || !signReady}>
                   {#if task.running && task.kind === "backup"}
                     <span class="spinner"></span> Backing up…
                   {:else}
@@ -515,7 +698,8 @@
                     {:else if verifyResult.ok}
                       <strong>Archive is intact</strong>
                       <span>
-                        {verifyResult.generations} snapshot{verifyResult.generations === 1 ? "" : "s"} verified
+                        {verifyResult.generations} snapshot{verifyResult.generations === 1 ? "" : "s"} verified ·
+                        {verifyResult.message}
                       </span>
                     {:else}
                       <strong>Verification failed</strong>
@@ -535,6 +719,21 @@
                       Verify
                     {/if}
                   </button>
+                </div>
+                <div class="verify-key">
+                  <label class="field-label" for="verify-key">Signed by (optional)</label>
+                  <div class="token-row">
+                    <input
+                      id="verify-key"
+                      class="text-input"
+                      spellcheck="false"
+                      placeholder="Paste a public key, or choose a .pub file"
+                      disabled={busy}
+                      bind:value={verifyKey}
+                    />
+                    <button class="btn" onclick={pickVerifyKey} disabled={busy}>Choose…</button>
+                  </div>
+                  <p class="note">With a public key, every snapshot must be signed by it.</p>
                 </div>
               </section>
               <TaskPanel
@@ -868,6 +1067,55 @@
     color: var(--text);
     font: 13px/1.5 var(--mono);
     resize: vertical;
+  }
+
+  .text-input {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    height: 32px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface-2);
+    color: var(--text);
+    font: 13px var(--mono);
+  }
+
+  .text-input:focus {
+    border-color: var(--accent);
+    outline: none;
+  }
+
+  .sign-detail {
+    margin-top: 14px;
+  }
+
+  .token-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .token-row .snapshot-select,
+  .token-row .text-input {
+    flex: 1;
+    max-width: none;
+  }
+
+  .advanced {
+    margin-top: 14px;
+    color: var(--text-2);
+    font-size: 13px;
+  }
+
+  .advanced summary {
+    margin-bottom: 8px;
+    cursor: pointer;
+  }
+
+  .verify-key {
+    flex-basis: 100%;
   }
 
   .exclude:focus {

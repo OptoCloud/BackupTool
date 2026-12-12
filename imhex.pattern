@@ -46,8 +46,11 @@ enum CompressionType : u8 {
 };
 
 enum SignatureType : u32 {
-    None    = 0,
-    Ed25519 = 1,
+    None      = 0,
+    Ed25519   = 1, // 64-byte Ed25519 signature of integrity_hash
+    SshSig    = 2, // OpenSSH SSHSIG blob, namespace "bpfs", message integrity_hash
+    EcdsaP256 = 3, // 64-byte r||s, ECDSA P-256 over SHA-256(integrity_hash)
+    EcdsaP384 = 4, // 96-byte r||s, ECDSA P-384 over SHA-384(integrity_hash)
 };
 
 // 20 bytes. Blobs are content-addressed and may be deduplicated against any
@@ -161,7 +164,7 @@ struct Generation {
 
     SignatureType signature_type;
     u32 signature_size;     // 0 if signature_type == None
-    byte signature[signature_size]; // Ed25519: 64 bytes, signs integrity_hash
+    byte signature[signature_size]; // signs integrity_hash; see SignatureType
 
     u32 suffix; // GENERATION_SUFFIX = 0x42504647 ("BPFG"), marks end of this generation
 };

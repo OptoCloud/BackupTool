@@ -32,6 +32,16 @@ async fn pick_archive_file(app: tauri::AppHandle, save: bool) -> Option<String> 
     rx.recv().ok().flatten()
 }
 
+/// Picks a signing key file: a bpfs key, an OpenSSH private key or a `.pub`.
+#[tauri::command]
+async fn pick_key_file(app: tauri::AppHandle) -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.dialog().file().pick_file(move |file| {
+        let _ = tx.send(file.map(|f| f.to_string()));
+    });
+    rx.recv().ok().flatten()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -42,6 +52,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             pick_folder,
             pick_archive_file,
+            pick_key_file,
+            commands::signing_key_info,
+            commands::list_token_keys,
             commands::pack_archive,
             commands::list_snapshots,
             commands::list_archive,

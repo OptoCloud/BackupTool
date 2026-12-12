@@ -29,4 +29,5 @@ tauri-plugin-fs = "2"
 bpfs-core = { path = "../../../bpfs-core" }
 bpfs-pack = { path = "../../../bpfs-pack" }
 bpfs-read = { path = "../../../bpfs-read" }
+bpfs-sign = { version = "1.0.0", path = "../../../bpfs-sign" }
 

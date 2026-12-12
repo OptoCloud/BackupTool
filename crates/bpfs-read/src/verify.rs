@@ -5,9 +5,8 @@ use std::path::PathBuf;
 
 use bpfs_core::errors::{ArchiveError, Result};
 use bpfs_core::progress::{Item, Monitor, Phase, Progress};
-use bpfs_core::signing::verify_integrity_hash;
+use bpfs_core::signing::PublicKey;
 use bpfs_core::types::enums::SignatureType;
-use ed25519_dalek::VerifyingKey;
 
 use crate::archive::Archive;
 use crate::generation::Generation;
@@ -122,12 +121,12 @@ pub fn verify_blob_hashes<R: Read + Seek>(
 ///
 /// This checks the signatures over the stored integrity hashes; run
 /// [`verify_integrity`] as well to check those hashes match the data.
-pub fn verify_signatures<R>(archive: &Archive<R>, key: &VerifyingKey) -> Result<()> {
+pub fn verify_signatures<R>(archive: &Archive<R>, key: &PublicKey) -> Result<()> {
     for (idx, gen) in archive.generations.iter().enumerate() {
         match SignatureType::try_from(gen.signature_type) {
             Ok(SignatureType::None) => return Err(ArchiveError::Unsigned(idx + 1)),
-            Ok(SignatureType::Ed25519) => {
-                if !verify_integrity_hash(key, &gen.integrity_hash, &gen.signature) {
+            Ok(_) => {
+                if !key.verify(gen.signature_type, &gen.integrity_hash, &gen.signature) {
                     return Err(ArchiveError::InvalidSignature(idx + 1));
                 }
             }
@@ -146,11 +145,33 @@ pub fn signed_generation_count<R>(archive: &Archive<R>) -> usize {
         .count()
 }
 
+/// A warning when the next snapshot would make the archive fail a signature
+/// check: unsigned after signed snapshots, or signed with a different key
+/// than earlier ones. `public` is the key the next snapshot will be signed
+/// with, if any.
+pub fn signing_warning<R>(
+    archive: &Archive<R>,
+    public: Option<&PublicKey>,
+    signing: bool,
+) -> Option<String> {
+    if !signing {
+        let signed = signed_generation_count(archive);
+        return (signed > 0)
+            .then(|| format!("{signed} earlier snapshot(s) are signed but this one will not be"));
+    }
+    let public = public?;
+    let other_key = archive.generations.iter().any(|g| {
+        g.signature_type != SignatureType::None as u32
+            && !public.verify(g.signature_type, &g.integrity_hash, &g.signature)
+    });
+    other_key.then(|| "earlier snapshots are signed with a different key".to_string())
+}
+
 /// Runs every available check: on-disk integrity, per-blob content hashes,
 /// and signatures if `key` is provided.
 pub fn verify_deep<R: Read + Seek>(
     archive: &Archive<R>,
-    key: Option<&VerifyingKey>,
+    key: Option<&PublicKey>,
     monitor: &dyn Monitor,
 ) -> Result<()> {
     verify_integrity(archive, monitor)?;
@@ -192,7 +213,7 @@ mod tests {
                 policy: &POLICY,
                 compression: CompressionType::Zstd,
                 block_size: DATA_BLOCK_SIZE,
-                signing_key: key,
+                signer: key.map(|k| k as &dyn bpfs_core::signing::SnapshotSigner),
                 existing_blobs: &NoExistingBlobs,
                 exclude: None,
             },
@@ -239,8 +260,13 @@ mod tests {
         let dir = sample_dir();
         let key = SigningKey::generate(&mut rand::rng());
         let archive = read_archive(Cursor::new(pack(dir.path(), Some(&key)))).unwrap();
-        assert!(verify_signatures(&archive, &key.verifying_key()).is_ok());
-        assert!(verify_deep(&archive, Some(&key.verifying_key()), &NoMonitor).is_ok());
+        assert!(verify_signatures(&archive, &PublicKey::Ed25519(key.verifying_key())).is_ok());
+        assert!(verify_deep(
+            &archive,
+            Some(&PublicKey::Ed25519(key.verifying_key())),
+            &NoMonitor
+        )
+        .is_ok());
     }
 
     #[test]
@@ -250,7 +276,7 @@ mod tests {
         let other = SigningKey::generate(&mut rand::rng());
         let archive = read_archive(Cursor::new(pack(dir.path(), Some(&key)))).unwrap();
         assert!(matches!(
-            verify_signatures(&archive, &other.verifying_key()),
+            verify_signatures(&archive, &PublicKey::Ed25519(other.verifying_key())),
             Err(ArchiveError::InvalidSignature(1))
         ));
     }
@@ -261,7 +287,7 @@ mod tests {
         let key = SigningKey::generate(&mut rand::rng());
         let archive = read_archive(Cursor::new(pack(dir.path(), None))).unwrap();
         assert!(matches!(
-            verify_signatures(&archive, &key.verifying_key()),
+            verify_signatures(&archive, &PublicKey::Ed25519(key.verifying_key())),
             Err(ArchiveError::Unsigned(1))
         ));
         assert_eq!(signed_generation_count(&archive), 0);
@@ -284,7 +310,7 @@ mod tests {
                 policy: &POLICY,
                 compression: CompressionType::Zstd,
                 block_size: DATA_BLOCK_SIZE,
-                signing_key: None,
+                signer: None,
                 existing_blobs: &NoExistingBlobs,
                 exclude: None,
             },
@@ -295,7 +321,7 @@ mod tests {
         verify_integrity(&archive, &NoMonitor).unwrap();
         assert_eq!(signed_generation_count(&archive), 1);
         assert!(matches!(
-            verify_signatures(&archive, &key.verifying_key()),
+            verify_signatures(&archive, &PublicKey::Ed25519(key.verifying_key())),
             Err(ArchiveError::Unsigned(2))
         ));
     }

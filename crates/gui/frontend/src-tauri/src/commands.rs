@@ -5,20 +5,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::State;
 
 use bpfs_core::append::AppendPoint;
 use bpfs_core::progress::{Monitor, Phase, Progress};
+use bpfs_core::signing::{PublicKey, SnapshotSigner};
 use bpfs_core::types::enums::CompressionType;
 use bpfs_core::util::{format_bytes, to_hex};
 use bpfs_pack::pack::{pack_into_file, PackOptions};
 use bpfs_pack::policy::compression::DefaultCompressionPolicy;
 use bpfs_pack::scan::exclude::ExcludeRules;
 use bpfs_read::iter::{current_files, current_symlinks, extract_files, Selection};
-use bpfs_read::verify::{verify_blob_hashes, verify_integrity};
+use bpfs_read::verify::{
+    signed_generation_count, signing_warning, verify_blob_hashes, verify_integrity,
+    verify_signatures,
+};
 use bpfs_read::{read_archive_with_monitor, Archive};
+use bpfs_sign::{KeyKind, SignerOptions};
 
 type ArchiveFile = Archive<BufReader<File>>;
 
@@ -254,6 +259,71 @@ pub fn cancel_task(state: State<'_, TaskState>) {
 }
 
 // ---------------------------------------------------------------------------
+// Signing keys
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SigningKeyDto {
+    /// "file", "sshPrivateKey", "sshAgent" or "pkcs11".
+    pub kind: &'static str,
+    /// e.g. "Ed25519" or "SSH sk-ssh-ed25519@openssh.com".
+    pub algorithm: String,
+    /// The public key, as `verify --public-key` and the Verify page read it.
+    pub public_key: String,
+    pub needs_pin: bool,
+}
+
+/// What a signing key string names, and its public key. Needs no PIN.
+#[tauri::command]
+pub async fn signing_key_info(spec: String) -> Result<SigningKeyDto, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let kind = bpfs_sign::key_kind(&spec).map_err(map_err)?;
+        let public = bpfs_sign::public_key(&spec).map_err(map_err)?;
+        Ok(SigningKeyDto {
+            kind: match kind {
+                KeyKind::File => "file",
+                KeyKind::SshPrivateKey => "sshPrivateKey",
+                KeyKind::SshAgent => "sshAgent",
+                KeyKind::Pkcs11 => "pkcs11",
+            },
+            algorithm: public.to_string(),
+            public_key: public.to_text().trim_end().to_string(),
+            needs_pin: kind.may_need_pin(&spec),
+        })
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[derive(Serialize)]
+pub struct TokenKeyDto {
+    pub uri: String,
+    pub token: String,
+    pub label: String,
+    pub algorithm: String,
+}
+
+/// The keys on plugged-in PKCS#11 tokens (YubiKey PIV, smart cards).
+#[tauri::command]
+pub async fn list_token_keys(module: Option<String>) -> Result<Vec<TokenKeyDto>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let module = module.filter(|m| !m.trim().is_empty()).map(PathBuf::from);
+        let keys = bpfs_sign::pkcs11::list_keys(module.as_deref()).map_err(map_err)?;
+        Ok(keys
+            .into_iter()
+            .map(|k| TokenKeyDto {
+                uri: k.uri,
+                token: k.token,
+                label: k.label,
+                algorithm: k.algorithm,
+            })
+            .collect())
+    })
+    .await
+    .map_err(map_err)?
+}
+
+// ---------------------------------------------------------------------------
 // Back up
 
 #[derive(Serialize)]
@@ -267,12 +337,20 @@ pub struct PackSummaryDto {
     pub integrity_hash: String,
 }
 
+/// The key to sign a new snapshot with, and the token PIN if it needs one.
+#[derive(Deserialize)]
+pub struct SigningRequest {
+    pub key: String,
+    pub pin: Option<String>,
+}
+
 #[tauri::command]
 pub async fn pack_archive(
     src: String,
     out: String,
     compression: String,
     exclude: Vec<String>,
+    signing: Option<SigningRequest>,
     on_event: Channel<TaskEvent>,
     state: State<'_, TaskState>,
 ) -> Result<PackSummaryDto, String> {
@@ -283,8 +361,27 @@ pub async fn pack_archive(
         other => return Err(format!("unknown compression {other}")),
     };
     let excludes = ExcludeRules::new(&exclude, &[]).map_err(|e| format!("{e:#}"))?;
+    let signing = signing.filter(|s| !s.key.trim().is_empty());
     run_task(&state, on_event, move |monitor| {
-        pack(&src, &out, compression, &excludes, monitor)
+        let signer = match signing {
+            Some(SigningRequest { key, pin }) => {
+                monitor.log(&format!("Opening signing key {}", bpfs_sign::redact(&key)));
+                let options = SignerOptions {
+                    pin: pin.filter(|p| !p.is_empty()),
+                    interactive: false,
+                };
+                Some(bpfs_sign::open_signer(&key, &options).map_err(map_err)?)
+            }
+            None => None,
+        };
+        pack(
+            &src,
+            &out,
+            compression,
+            &excludes,
+            signer.as_deref().map(|s| s as &dyn SnapshotSigner),
+            monitor,
+        )
     })
     .await
 }
@@ -294,6 +391,7 @@ fn pack(
     out: &str,
     compression: CompressionType,
     excludes: &ExcludeRules,
+    signer: Option<&dyn SnapshotSigner>,
     monitor: &ChannelMonitor,
 ) -> Result<PackSummaryDto, String> {
     let out_path = Path::new(out);
@@ -308,7 +406,12 @@ fn pack(
     ));
 
     let point = if appending {
-        let point = open_archive(out, monitor)?.append_point();
+        let archive = open_archive(out, monitor)?;
+        let public = signer.and_then(|s| s.public_key());
+        if let Some(warning) = signing_warning(&archive, public.as_ref(), signer.is_some()) {
+            monitor.log(&format!("Warning: {warning}"));
+        }
+        let point = archive.append_point();
         monitor.log(&format!(
             "Archive has {} snapshots and {} stored blobs",
             point.generation_idx,
@@ -322,6 +425,7 @@ fn pack(
     let policy = DefaultCompressionPolicy::default();
     let options = PackOptions {
         exclude: Some(excludes),
+        signer,
         ..PackOptions::at(&point, &policy, compression)
     };
     let summary = pack_into_file(out_path, Path::new(src), appending, options, monitor)
@@ -455,6 +559,16 @@ pub async fn extract_archive(
     .await
 }
 
+/// A public key pasted as text, or the path of a file holding one.
+fn load_public_key(text: &str) -> Result<PublicKey, String> {
+    if let Ok(key) = PublicKey::parse(text) {
+        return Ok(key);
+    }
+    let contents = std::fs::read_to_string(text.trim())
+        .map_err(|_| "the public key is not a valid key or a readable file".to_string())?;
+    PublicKey::parse(&contents).map_err(map_err)
+}
+
 #[derive(Serialize)]
 pub struct VerifyResultDto {
     pub generations: usize,
@@ -466,9 +580,14 @@ pub struct VerifyResultDto {
 pub async fn verify_archive(
     path: String,
     deep: bool,
+    public_key: Option<String>,
     on_event: Channel<TaskEvent>,
     state: State<'_, TaskState>,
 ) -> Result<VerifyResultDto, String> {
+    let public_key = match public_key.filter(|k| !k.trim().is_empty()) {
+        Some(text) => Some(load_public_key(&text)?),
+        None => None,
+    };
     run_task(&state, on_event, move |monitor| {
         monitor.log(&format!(
             "Verifying {path}{}",
@@ -503,10 +622,25 @@ pub async fn verify_archive(
                 return fail(generations, e.to_string());
             }
         }
+        let message = match &public_key {
+            Some(key) => {
+                if let Err(e) = verify_signatures(&archive, key) {
+                    return fail(generations, e.to_string());
+                }
+                monitor.log(&format!("Every snapshot is signed by the given {key} key"));
+                "All snapshots are signed by the given key".to_string()
+            }
+            None => match signed_generation_count(&archive) {
+                0 => "No snapshots are signed".to_string(),
+                n => format!(
+                    "{n} of {generations} snapshots are signed (add a public key to check them)"
+                ),
+            },
+        };
         Ok(VerifyResultDto {
             generations,
             ok: true,
-            message: "OK".to_string(),
+            message,
         })
     })
     .await

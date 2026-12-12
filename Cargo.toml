@@ -3,6 +3,7 @@ members = [
   "crates/bpfs-core",
   "crates/bpfs-pack",
   "crates/bpfs-read",
+  "crates/bpfs-sign",
   "crates/bpfs-cli",
   "crates/gui/frontend/src-tauri",
 ]

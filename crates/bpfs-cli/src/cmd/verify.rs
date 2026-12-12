@@ -8,11 +8,11 @@ use bpfs_read::verify::{
     signed_generation_count, verify_blob_hashes, verify_integrity, verify_signatures,
 };
 
-use super::keys::load_verifying_key;
+use super::keys::load_public_key;
 use super::progress::StderrMonitor;
 
 pub fn run(archive: &str, deep: bool, public_key: Option<&str>) -> Result<()> {
-    let key = public_key.map(load_verifying_key).transpose()?;
+    let key = public_key.map(load_public_key).transpose()?;
     let monitor = StderrMonitor::new();
     let file = File::open(Path::new(archive)).with_context(|| format!("opening {archive}"))?;
     let archive_data = read_archive_with_monitor(BufReader::new(file), &monitor)

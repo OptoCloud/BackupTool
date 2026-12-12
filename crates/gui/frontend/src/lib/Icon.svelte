@@ -18,6 +18,7 @@
     stop: "M8 8h8v8H8z M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z",
     log: "M5 5h14v14H5z M8 9h8 M8 12h8 M8 15h5",
     chevron: "M9 6l6 6-6 6",
+    key: "M6 10a4 4 0 1 0 8 0 4 4 0 0 0-8 0z M12.8 12.8 20 20 M16.5 16.5l-2 2 M19 19l-2 2",
   } as const;
 
   export type IconName = keyof typeof paths;

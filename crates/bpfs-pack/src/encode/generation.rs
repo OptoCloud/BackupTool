@@ -3,10 +3,9 @@ use sha2::{Digest, Sha256};
 use std::io::{self, Write};
 
 use bpfs_core::constants::{GENERATION_SUFFIX, SYMLINKS_SINCE_VERSION};
-use bpfs_core::signing::sign_integrity_hash;
+use bpfs_core::signing::SnapshotSigner;
 use bpfs_core::types::enums::CompressionType;
 use bpfs_core::types::packed::{BlobEntry, DirectoryEntry, FileEntry, SymlinkEntry};
-use ed25519_dalek::SigningKey;
 
 use crate::encode::data::write_section;
 use crate::encode::{entries, strings};
@@ -47,7 +46,7 @@ pub struct GenerationInput<'a> {
     pub data_sections: &'a [SectionSpec],
     pub block_size: u32,
     pub previous_integrity_hash: [u8; 32],
-    pub signing_key: Option<&'a SigningKey>,
+    pub signer: Option<&'a dyn SnapshotSigner>,
 }
 
 pub struct GenerationOutput {
@@ -160,12 +159,12 @@ pub fn write_generation_with_progress<W: Write>(
     let integrity_hash: [u8; 32] = hasher.finalize().into();
     out.write_all(&integrity_hash)?;
 
-    match input.signing_key {
-        Some(key) => {
-            let sig = sign_integrity_hash(key, &integrity_hash);
-            out.write_u32_le(1)?; // SignatureType::Ed25519
-            out.write_u32_le(u32::try_from(sig.len()).unwrap())?;
-            out.write_all(&sig)?;
+    match input.signer {
+        Some(signer) => {
+            let sig = signer.sign(&integrity_hash).map_err(io::Error::other)?;
+            out.write_u32_le(sig.kind as u32)?;
+            out.write_u32_le(u32::try_from(sig.bytes.len()).map_err(io::Error::other)?)?;
+            out.write_all(&sig.bytes)?;
         }
         None => {
             out.write_u32_le(0)?; // SignatureType::None

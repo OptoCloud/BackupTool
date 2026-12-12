@@ -6,9 +6,13 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-ed25519-dalek = { version = "3", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["pem", "rand_core"] }
 filetime = "0.2.26"
+p256 = { version = "0.14", features = ["ecdsa", "pem"] }
+p384 = { version = "0.14", features = ["ecdsa", "pem"] }
 rand = "0.10"
+sha2 = "0.11"
+ssh-key = { version = "0.7", default-features = false, features = ["std", "ed25519", "p256", "p384"] }
 thiserror = "2"
 
 [dev-dependencies]

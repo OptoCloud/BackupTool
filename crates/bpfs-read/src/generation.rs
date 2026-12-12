@@ -290,7 +290,7 @@ mod tests {
             data_sections: &SECTIONS,
             block_size: 4,
             previous_integrity_hash: ZERO_HASH,
-            signing_key,
+            signer: signing_key.map(|k| k as &dyn bpfs_core::signing::SnapshotSigner),
         };
         let mut buf = Vec::new();
         let mut contents = vec![b"hello".to_vec(), Vec::new()];

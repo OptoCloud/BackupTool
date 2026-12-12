@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
-use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
 
 use bpfs_core::append::{AppendPoint, ExistingBlob, ExistingBlobLookup};
@@ -19,6 +18,7 @@ use bpfs_core::constants::{
 };
 use bpfs_core::filetimes::now_archive_time;
 use bpfs_core::progress::{Item, Monitor, NoMonitor, Phase, Progress};
+use bpfs_core::signing::{PublicKey, Signature, SnapshotSigner};
 use bpfs_core::sort::sort_key;
 use bpfs_core::strings::os_to_bytes;
 use bpfs_core::types::enums::{CompressionType, SectionKind};
@@ -51,7 +51,8 @@ pub struct PackOptions<'a> {
     pub compression: CompressionType,
     /// Uncompressed size of each data block.
     pub block_size: u32,
-    pub signing_key: Option<&'a SigningKey>,
+    /// Signs the snapshot once it is written, or `None` to leave it unsigned.
+    pub signer: Option<&'a dyn SnapshotSigner>,
     pub existing_blobs: &'a dyn ExistingBlobLookup,
     /// Paths to leave out, or `None` to back up everything.
     pub exclude: Option<&'a ExcludeRules>,
@@ -73,7 +74,7 @@ impl<'a> PackOptions<'a> {
             policy,
             compression,
             block_size: DATA_BLOCK_SIZE,
-            signing_key: None,
+            signer: None,
             existing_blobs: &point.blobs,
             exclude: None,
         }
@@ -437,6 +438,9 @@ pub fn pack_directory_with_monitor<W: Write>(
     ];
 
     let strings = interner.as_slices();
+    let signer = options
+        .signer
+        .map(|inner| PromptingSigner { inner, monitor });
     let input = GenerationInput {
         version: options.format_version,
         created_at: now_archive_time(),
@@ -449,7 +453,7 @@ pub fn pack_directory_with_monitor<W: Write>(
         data_sections: &data_sections,
         block_size: options.block_size,
         previous_integrity_hash: options.previous_integrity_hash,
-        signing_key: options.signing_key,
+        signer: signer.as_ref().map(|s| s as &dyn SnapshotSigner),
     };
 
     let state = PackState {
@@ -597,6 +601,26 @@ impl SectionSource for FileSections<'_> {
 /// If packing fails or is cancelled, the file is restored to its previous
 /// length (or removed if it was created), so the archive is never left with a
 /// partial generation.
+/// Logs the signer's prompt (e.g. "Touch your security key") right before it
+/// signs, which is after all data is written and can block for a while.
+struct PromptingSigner<'a> {
+    inner: &'a dyn SnapshotSigner,
+    monitor: &'a dyn Monitor,
+}
+
+impl SnapshotSigner for PromptingSigner<'_> {
+    fn sign(&self, integrity_hash: &[u8; 32]) -> bpfs_core::errors::Result<Signature> {
+        if let Some(prompt) = self.inner.prompt() {
+            self.monitor.log(&prompt);
+        }
+        self.inner.sign(integrity_hash)
+    }
+
+    fn public_key(&self) -> Option<PublicKey> {
+        self.inner.public_key()
+    }
+}
+
 pub fn pack_into_file(
     archive_path: &Path,
     root: &Path,
@@ -684,7 +708,7 @@ mod tests {
             policy,
             compression: CompressionType::Zstd,
             block_size: DATA_BLOCK_SIZE,
-            signing_key: None,
+            signer: None,
             existing_blobs: &NoExistingBlobs,
             exclude: None,
         }

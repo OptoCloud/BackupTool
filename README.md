@@ -8,7 +8,7 @@ A backup tool built around **BPFS**, a custom archive format. It includes a comm
 - Groups similar files together before compressing them, which improves the compression ratio.
 - Compresses data in 64 MB blocks on all CPU cores with Zstandard (default) or Brotli, so memory use stays bounded and restoring a file only decompresses the blocks it needs.
 - Stores already-compressed or high-entropy data (images, video, archives) without compressing it again.
-- Uses generational archives. Each generation has its own string table, and its SHA-256 hash links it to the previous one. Generations can optionally be signed with Ed25519.
+- Uses generational archives. Each generation has its own string table, and its SHA-256 hash links it to the previous one. Generations can optionally be signed: with a key file, an SSH key (including FIDO security keys and ssh-agent), or a key on a YubiKey, smart card or HSM through PKCS#11.
 - Stores file names exactly, including names that are not valid UTF-8.
 - Stores symbolic links as links (with their target, even if it is missing) and restores them after all files. Restores never write through an existing symlink.
 - Verifies archives: by default it checks every section hash and the generation hash chain, and `--deep` also re-hashes every blob's content.
@@ -64,9 +64,31 @@ bpfs-cli keygen <OUT>
 
 ### Signing
 
-`bpfs-cli keygen backup.key` writes a private key to `backup.key` (readable only by you on Unix) and its public key to `backup.key.pub`. Both are 64 hex characters.
+`pack --sign-key KEY` signs the new snapshot. `verify --public-key KEY` then requires every snapshot in the archive to carry a valid signature from that key, so an unsigned or re-signed snapshot added later fails the check. Without `--public-key`, `verify` only reports how many snapshots are signed. `pack` warns when a snapshot would break that: unsigned after signed ones, or signed with a different key.
 
-Pass `--sign-key backup.key` to `pack` to sign each new snapshot. `verify --public-key backup.key.pub` (or the hex key itself) then requires every snapshot in the archive to carry a valid signature from that key, so an unsigned or re-signed snapshot added later fails the check. Without `--public-key`, `verify` only reports how many snapshots are signed.
+`--sign-key` takes any of these:
+
+| Key | Example | Notes |
+| --- | --- | --- |
+| A bpfs key file | `backup.key` | `bpfs-cli keygen backup.key` writes the private key (readable only by you on Unix) and `backup.key.pub`. Both are 64 hex characters. |
+| An OpenSSH private key | `~/.ssh/id_ed25519` | Signed by `ssh-keygen -Y sign`, which asks for the passphrase. |
+| A FIDO security key | `~/.ssh/id_ed25519_sk` | A YubiKey or other FIDO2 key set up with `ssh-keygen -t ed25519-sk`. Touch the key when it blinks. |
+| A key in ssh-agent | `~/.ssh/id_ed25519.pub` | The public key file (or the `ssh-ed25519 AAAA...` line). Works with ssh-agent, Pageant, 1Password, gpg-agent and others. |
+| A PKCS#11 token | `pkcs11:token=...;id=%02` | YubiKey PIV, Nitrokey, smart cards and HSMs. Needs Yubico PIV Tool (ykcs11) or OpenSC. |
+
+`bpfs-cli public-key KEY` prints the public key for any of them, in the form `verify --public-key` takes (hex, an OpenSSH public key line, or a PEM public key). `--public-key` also accepts a file holding one.
+
+For a PKCS#11 token, `bpfs-cli tokens` lists the keys on the plugged-in tokens with the URI to pass to `--sign-key`. It finds ykcs11 or OpenSC where they are usually installed; use `--module` (or `module-path=` in the URI, or `BPFS_PKCS11_MODULE`) otherwise. `pack` asks for the token PIN, or reads it from `BPFS_PKCS11_PIN`. Ed25519 keys (YubiKey 5.7 and later), ECDSA P-256 and ECDSA P-384 keys are supported. To set up a YubiKey PIV key:
+
+```sh
+ykman piv keys generate --algorithm ECCP256 9c pubkey.pem
+ykman piv certificates generate --subject "CN=backuptool" 9c pubkey.pem
+bpfs-cli tokens
+```
+
+The GUI has the same choices under Signing on the Back up page, and Verify on the Browse page takes a public key. The GUI cannot ask for an SSH key passphrase: load such keys into ssh-agent and choose their `.pub` file.
+
+SSH signatures use the namespace `bpfs`, so they cannot be mistaken for a git commit or file signature made with the same key.
 
 ## Contributing and releases
 

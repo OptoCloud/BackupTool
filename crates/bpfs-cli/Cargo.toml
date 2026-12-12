@@ -10,7 +10,8 @@ bpfs-core = { path = "../bpfs-core" }
 bpfs-pack = { path = "../bpfs-pack" }
 bpfs-read = { path = "../bpfs-read" }
 clap = { version = "4", features = ["derive"] }
-ed25519-dalek = "3"
 anyhow = "1"
+rpassword = "7"
+bpfs-sign = { version = "1.0.0", path = "../bpfs-sign" }
 [dev-dependencies]
 tempfile = "3"

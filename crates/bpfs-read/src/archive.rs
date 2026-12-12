@@ -313,7 +313,7 @@ mod tests {
             policy: &POLICY,
             compression: CompressionType::Zstd,
             block_size: DATA_BLOCK_SIZE,
-            signing_key: None,
+            signer: None,
             existing_blobs: &NoExistingBlobs,
             exclude: None,
         }

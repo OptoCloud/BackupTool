@@ -1,0 +1,19 @@
+[package]
+name = "bpfs-sign"
+version.workspace = true
+edition = "2021"
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+bpfs-core = { path = "../bpfs-core" }
+cryptoki = "0.12"
+ed25519-dalek = "3"
+p256 = { version = "0.14", features = ["ecdsa"] }
+p384 = { version = "0.14", features = ["ecdsa"] }
+sha2 = "0.11"
+ssh-key = { version = "0.7", default-features = false, features = ["std", "ed25519", "p256", "p384"] }
+tempfile = "3"
+
+[dev-dependencies]
+rand = "0.10"

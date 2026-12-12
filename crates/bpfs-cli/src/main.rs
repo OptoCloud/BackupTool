@@ -39,8 +39,12 @@ enum Command {
         /// Compression for compressible files
         #[arg(long, value_enum, default_value_t = Codec::Zstd)]
         compression: Codec,
-        /// Sign the new snapshot with this private key file (see `keygen`)
-        #[arg(long, value_name = "FILE")]
+        /// Sign the new snapshot with KEY: a key file from `keygen`, an
+        /// OpenSSH private key (also FIDO security keys such as
+        /// id_ed25519_sk), an OpenSSH public key whose private key is in
+        /// ssh-agent, or a PKCS#11 URI (YubiKey PIV, smart cards; see
+        /// `tokens`). A token PIN is asked for, or read from BPFS_PKCS11_PIN
+        #[arg(long, value_name = "KEY")]
         sign_key: Option<String>,
         /// Leave out paths matching this gitignore-style pattern, relative
         /// to SRC (repeatable), e.g. `node_modules/`, `*.tmp`, `/build`
@@ -53,6 +57,20 @@ enum Command {
     },
     /// Create a signing key pair: OUT (private) and OUT.pub (public)
     Keygen { out: String },
+    /// Print the public key of a signing key (anything --sign-key takes), for
+    /// `verify --public-key`
+    PublicKey {
+        #[arg(value_name = "KEY")]
+        key: String,
+    },
+    /// List the keys on plugged-in PKCS#11 tokens (YubiKey PIV, smart
+    /// cards) with the URI to pass to --sign-key
+    Tokens {
+        /// PKCS#11 module to load (default: BPFS_PKCS11_MODULE, or ykcs11
+        /// or OpenSC where they are usually installed)
+        #[arg(long, value_name = "PATH")]
+        module: Option<std::path::PathBuf>,
+    },
     /// List the archive's snapshots, oldest first
     Snapshots { archive: String },
     /// List the files of a snapshot (the latest by default)
@@ -80,8 +98,9 @@ enum Command {
         archive: String,
         #[arg(long)]
         deep: bool,
-        /// Require every snapshot to be signed by this public key (a .pub
-        /// file or the key in hex)
+        /// Require every snapshot to be signed by this public key: hex, an
+        /// OpenSSH public key or a PEM public key, or a file holding one
+        /// (see `public-key`)
         #[arg(long, value_name = "KEY")]
         public_key: Option<String>,
     },
@@ -108,6 +127,8 @@ fn main() -> Result<()> {
             &exclude_from,
         ),
         Command::Keygen { out } => cmd::keys::keygen(&out),
+        Command::PublicKey { key } => cmd::keys::print_public_key(&key),
+        Command::Tokens { module } => cmd::keys::list_tokens(module.as_deref()),
         Command::Snapshots { archive } => cmd::snapshots::run(&archive),
         Command::Ls {
             archive,

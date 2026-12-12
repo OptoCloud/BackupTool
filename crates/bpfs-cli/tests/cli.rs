@@ -294,6 +294,63 @@ fn signed_archives_verify_only_with_the_right_key() {
     fails(bpfs(&[&"verify", &f.archive, &"--public-key", &public]));
 }
 
+/// Signs with an OpenSSH key through the real `ssh-keygen`, when installed.
+#[test]
+fn ssh_keys_sign_and_verify() {
+    let f = fixture();
+    let key = f.root.join("id_ed25519");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "test", "-f"])
+        .arg(&key)
+        .output();
+    if !made.is_ok_and(|o| o.status.success()) {
+        eprintln!("ssh-keygen not available; skipping");
+        return;
+    }
+    let public = f.root.join("id_ed25519.pub");
+
+    let out = ok(bpfs(&[&"public-key", &key]));
+    assert!(out.starts_with("ssh-ed25519 "), "{out}");
+
+    ok(bpfs(&[&"pack", &f.src, &f.archive, &"--sign-key", &key]));
+    let out = ok(bpfs(&[&"verify", &f.archive, &"--public-key", &public]));
+    assert!(out.contains("all signed by the given key"), "{out}");
+    let line = fs::read_to_string(&public).unwrap();
+    ok(bpfs(&[
+        &"verify",
+        &f.archive,
+        &"--public-key",
+        &line.trim(),
+    ]));
+
+    // A bpfs key does not verify an SSH signature, and the other way round.
+    let file_key = f.root.join("filekey");
+    ok(bpfs(&[&"keygen", &file_key]));
+    fails(bpfs(&[
+        &"verify",
+        &f.archive,
+        &"--public-key",
+        &f.root.join("filekey.pub"),
+    ]));
+
+    // Switching keys warns, and the archive no longer verifies with either.
+    let out = bpfs(&[&"pack", &f.src, &f.archive, &"--sign-key", &file_key]);
+    let warning = String::from_utf8_lossy(&out.stderr).into_owned();
+    ok(out);
+    assert!(warning.contains("signed with a different key"), "{warning}");
+    fails(bpfs(&[&"verify", &f.archive, &"--public-key", &public]));
+}
+
+#[test]
+fn unknown_signing_keys_fail_before_packing() {
+    let f = fixture();
+    let junk = f.root.join("junk");
+    fs::write(&junk, "not a key").unwrap();
+    let err = fails(bpfs(&[&"pack", &f.src, &f.archive, &"--sign-key", &junk]));
+    assert!(err.contains("not a bpfs key file"), "{err}");
+    assert!(!f.archive.exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn private_keys_are_owner_only() {
