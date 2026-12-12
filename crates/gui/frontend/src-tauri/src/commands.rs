@@ -16,7 +16,7 @@ use bpfs_core::util::{format_bytes, to_hex};
 use bpfs_pack::pack::{pack_into_file, PackOptions};
 use bpfs_pack::policy::compression::DefaultCompressionPolicy;
 use bpfs_pack::scan::exclude::ExcludeRules;
-use bpfs_read::iter::{current_files, current_symlinks, extract_files};
+use bpfs_read::iter::{current_files, current_symlinks, extract_files, Selection};
 use bpfs_read::verify::{verify_blob_hashes, verify_integrity};
 use bpfs_read::{read_archive_with_monitor, Archive};
 
@@ -431,13 +431,11 @@ pub async fn extract_archive(
         monitor.log(&format!("Restoring {which} of {path} to {dest}"));
         let archive = open_archive(&path, monitor)?;
         let gen = archive.snapshot(snapshot).map_err(map_err)?;
-        let files = current_files(gen).map_err(map_err)?;
-        let symlinks = current_symlinks(gen).map_err(map_err)?;
+        let selection = Selection::all(gen).map_err(map_err)?;
         let summary = extract_files(
             &archive,
             gen,
-            &files,
-            &symlinks,
+            &selection,
             &PathBuf::from(&dest),
             overwrite,
             monitor,
