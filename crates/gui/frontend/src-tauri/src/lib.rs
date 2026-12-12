@@ -70,6 +70,7 @@ pub fn run() {
             commands::signing_key_info,
             commands::security_key_setup_info,
             commands::enroll_security_key,
+            commands::security_key_signer,
             commands::list_token_keys,
             commands::pack_archive,
             commands::list_snapshots,

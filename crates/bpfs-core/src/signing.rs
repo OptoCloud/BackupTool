@@ -169,6 +169,32 @@ impl PublicKey {
     }
 }
 
+impl PublicKey {
+    /// The OpenSSH SHA-256 fingerprint (`SHA256:...`) of an SSH key.
+    pub fn ssh_fingerprint(&self) -> Option<String> {
+        match self {
+            Self::Ssh(k) => Some(k.fingerprint(ssh_key::HashAlg::Sha256).to_string()),
+            _ => None,
+        }
+    }
+
+    /// The public key an SSH signature names as its signer. Every `SSHSIG`
+    /// carries one, but it proves nothing by itself: whoever made the
+    /// signature chose it. Trust it only once something else vouches for
+    /// it, e.g. a security key proving it holds the private half.
+    pub fn named_in_signature(signature_type: u32, signature: &[u8]) -> Option<PublicKey> {
+        if signature_type != SignatureType::SshSig as u32 {
+            return None;
+        }
+        let mut decoder = ssh_key::encoding::Decoder::from_bytes(signature).ok()?;
+        let sig = ssh_key::SshSig::decode(&mut decoder).ok()?;
+        Some(Self::Ssh(ssh_key::PublicKey::new(
+            sig.public_key().clone(),
+            "",
+        )))
+    }
+}
+
 impl fmt::Display for PublicKey {
     /// A short description such as "Ed25519" or "SSH sk-ssh-ed25519@openssh.com".
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -354,6 +380,11 @@ mod tests {
         let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let other_public = PublicKey::Ssh(other.public_key().clone());
         assert!(!other_public.verify(2, &hash, &bytes));
+
+        let named = PublicKey::named_in_signature(2, &bytes).unwrap();
+        assert_eq!(named.to_text(), public.to_text());
+        assert!(PublicKey::named_in_signature(1, &bytes).is_none());
+        assert!(PublicKey::named_in_signature(2, b"garbage").is_none());
     }
 
     #[test]

@@ -90,6 +90,8 @@
   let fido2KeyFile = $state(savedSigning.fido2KeyFile ?? "");
   let fido2Algorithm = $state<"ecdsa" | "ed25519">("ecdsa");
   let fido2RequirePin = $state(false);
+  let fido2Resident = $state(true);
+  let provingKey = $state(false);
   let enrolling = $state(false);
   /** Whether the system shows its own security key PIN prompt (Windows). */
   let systemAsksForPin = $state(true);
@@ -244,6 +246,7 @@
         path,
         algorithm: fido2Algorithm,
         requirePin: fido2RequirePin,
+        resident: fido2Resident,
         pin: systemAsksForPin ? null : pin,
       });
       toast("success", "Security key set up. Snapshots will ask for a touch when they are signed.");
@@ -251,6 +254,18 @@
       toast("error", `Could not set up the security key: ${e}`);
     } finally {
       enrolling = false;
+    }
+  }
+
+  async function verifyKeyFromSecurityKey() {
+    provingKey = true;
+    try {
+      verifyKey = await invoke<string>("security_key_signer", { path: archivePath, pin: pin || null });
+      toast("success", "The security key holds the key that signed this archive. Verify now checks every snapshot against it.");
+    } catch (e) {
+      toast("error", `Security key: ${e}`);
+    } finally {
+      provingKey = false;
     }
   }
 
@@ -584,6 +599,10 @@
                       <input type="checkbox" bind:checked={fido2RequirePin} disabled={busy || enrolling} />
                       Ask for the PIN on every signature, not just a touch
                     </label>
+                    <label class="check">
+                      <input type="checkbox" bind:checked={fido2Resident} disabled={busy || enrolling} />
+                      Store the key on the security key, so archives can be verified with it alone
+                    </label>
                   </details>
                   {#if enrolling}
                     <p class="note"><span class="spinner"></span> Touch your security key to make the new key…</p>
@@ -815,9 +834,20 @@
                       disabled={busy}
                       bind:value={verifyKey}
                     />
-                    <button class="btn" onclick={pickVerifyKey} disabled={busy}>Choose…</button>
+                    <button class="btn" onclick={pickVerifyKey} disabled={busy || provingKey}>Choose…</button>
+                    <button
+                      class="btn"
+                      onclick={verifyKeyFromSecurityKey}
+                      disabled={busy || provingKey || !archivePath}
+                      title="Touch the security key that signed this archive; no key file needed"
+                    >
+                      {#if provingKey}<span class="spinner"></span>{/if} Security key
+                    </button>
                   </div>
-                  <p class="note">With a public key, every snapshot must be signed by it.</p>
+                  <p class="note">
+                    With a public key, every snapshot must be signed by it. <strong>Security key</strong> gets it from the
+                    security key that signed the archive, if the key is stored on it.
+                  </p>
                 </div>
               </section>
               <TaskPanel
@@ -1447,6 +1477,12 @@
 
   .check input {
     accent-color: var(--accent);
+  }
+
+  .advanced .check {
+    display: flex;
+    margin-top: 8px;
+    white-space: normal;
   }
 
   /* Results */

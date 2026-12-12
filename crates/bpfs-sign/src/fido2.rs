@@ -34,6 +34,14 @@ const FLAG_USER_PRESENCE: u8 = 0x01;
 /// OpenSSH security key flag: the PIN (or a fingerprint) is needed for each
 /// signature.
 const FLAG_USER_VERIFICATION: u8 = 0x04;
+/// OpenSSH security key flag: the key is stored on the security key
+/// (a resident, or discoverable, credential).
+const FLAG_RESIDENT: u8 = 0x20;
+
+/// The SSHSIG namespace of the challenge a security key signs to prove it
+/// holds a key (see [`find_held_key`]). Different from [`SSH_NAMESPACE`], so
+/// the proof can never pass for a snapshot signature.
+const PROOF_NAMESPACE: &str = "bpfs-key-proof";
 
 fn fido_error(message: impl Into<String>) -> ArchiveError {
     ArchiveError::Signing(message.into())
@@ -66,6 +74,11 @@ pub struct EnrollOptions {
     pub algorithm: Fido2Algorithm,
     /// Require the PIN for every signature, not just a touch.
     pub require_pin: bool,
+    /// Store the key on the security key (a resident credential), so an
+    /// archive can later be verified with only the security key (see
+    /// [`find_held_key`]). Uses one of its credential slots, and security
+    /// keys with a PIN set ask for it once while making the key.
+    pub resident: bool,
     /// The security key's PIN. Windows asks for it itself; elsewhere it is
     /// needed when the key has a PIN set.
     pub pin: Option<String>,
@@ -79,6 +92,7 @@ impl Default for EnrollOptions {
         Self {
             algorithm: Fido2Algorithm::default(),
             require_pin: false,
+            resident: true,
             pin: None,
             comment: String::new(),
             application: DEFAULT_APPLICATION.to_string(),
@@ -113,6 +127,28 @@ struct NewCredential {
     public: CredentialPublicKey,
 }
 
+/// How strongly to ask for the PIN (or a fingerprint) on top of a touch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UserVerification {
+    Required,
+    /// Asked for where the security key has one set up.
+    Preferred,
+    Discouraged,
+}
+
+/// One request to sign `message`.
+struct AssertionRequest<'a> {
+    application: &'a str,
+    /// `None` asks for any key stored on the security key for
+    /// `application`.
+    key_handle: Option<&'a [u8]>,
+    user_verification: UserVerification,
+    /// Windows asks for the PIN itself, so it is only used elsewhere.
+    #[cfg_attr(windows, allow(dead_code))]
+    pin: Option<&'a str>,
+    message: &'a [u8],
+}
+
 /// What an assertion returns.
 #[derive(Debug)]
 struct Assertion {
@@ -133,6 +169,9 @@ pub fn enroll(options: &EnrollOptions) -> Result<PrivateKey> {
     let mut flags = FLAG_USER_PRESENCE;
     if options.require_pin {
         flags |= FLAG_USER_VERIFICATION;
+    }
+    if options.resident {
+        flags |= FLAG_RESIDENT;
     }
     let application = options.application.clone();
     let keypair = match credential.public {
@@ -217,7 +256,6 @@ pub struct Fido2Signer {
     key_handle: Vec<u8>,
     require_pin: bool,
     /// Windows asks for the PIN itself, so it is only used elsewhere.
-    #[cfg_attr(windows, allow(dead_code))]
     pin: Option<String>,
 }
 
@@ -306,7 +344,20 @@ impl SnapshotSigner for Fido2Signer {
         // `ssh-keygen -Y sign` does.
         let message = SshSig::signed_data(SSH_NAMESPACE, HashAlg::Sha512, integrity_hash)
             .map_err(|e| fido_error(e.to_string()))?;
-        let assertion = backend::get_assertion(self, &message)?;
+        let assertion = backend::get_assertions(&AssertionRequest {
+            application: &self.application,
+            key_handle: Some(&self.key_handle),
+            user_verification: if self.require_pin {
+                UserVerification::Required
+            } else {
+                UserVerification::Discouraged
+            },
+            pin: self.pin.as_deref(),
+            message: &message,
+        })?
+        .into_iter()
+        .next()
+        .ok_or_else(|| fido_error("the security key returned no signature"))?;
         let signature = self.ssh_signature(&assertion)?;
         let sig = SshSig::new(
             self.public.key_data().clone(),
@@ -342,6 +393,111 @@ impl SnapshotSigner for Fido2Signer {
             format!("Touch your security key to sign the snapshot ({fingerprint})")
         })
     }
+}
+
+/// Finds which of `candidates` the plugged-in security key holds, without
+/// any key file: the security key signs a fresh random challenge with the
+/// keys it stores for each candidate's application, and the candidate whose
+/// public key verifies that signature is returned. A key that verifies it
+/// can only be on this security key, so it is safe to trust even when the
+/// candidates come from an untrusted place, such as the public keys inside
+/// an archive's own signatures.
+///
+/// Works only for keys stored on the security key ([`EnrollOptions::resident`],
+/// or `ssh-keygen -O resident`). `pin` is used where the system does not ask
+/// for the PIN itself.
+pub fn find_held_key(candidates: &[PublicKey], pin: Option<&str>) -> Result<PublicKey> {
+    let mut security_keys: Vec<&ssh_key::PublicKey> = Vec::new();
+    for candidate in candidates {
+        if let PublicKey::Ssh(k) = candidate {
+            if application_of(k).is_some()
+                && !security_keys.iter().any(|s| s.key_data() == k.key_data())
+            {
+                security_keys.push(k);
+            }
+        }
+    }
+    if security_keys.is_empty() {
+        return Err(fido_error(
+            "the archive has no snapshots signed with a security key",
+        ));
+    }
+    let mut applications: Vec<&str> = security_keys
+        .iter()
+        .filter_map(|k| application_of(k))
+        .collect();
+    applications.sort_unstable();
+    applications.dedup();
+
+    let mut nonce = [0u8; 32];
+    random(&mut nonce)?;
+    let message = SshSig::signed_data(PROOF_NAMESPACE, HashAlg::Sha512, &nonce)
+        .map_err(|e| fido_error(e.to_string()))?;
+    let mut last_error = None;
+    for application in applications {
+        let assertions = match backend::get_assertions(&AssertionRequest {
+            application,
+            key_handle: None,
+            user_verification: UserVerification::Preferred,
+            pin,
+            message: &message,
+        }) {
+            Ok(a) => a,
+            Err(e) => {
+                last_error = Some(e);
+                continue;
+            }
+        };
+        for assertion in &assertions {
+            for key in security_keys
+                .iter()
+                .filter(|k| application_of(k) == Some(application))
+            {
+                if proves(key, assertion, &nonce) {
+                    return Ok(PublicKey::Ssh((*key).clone()));
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        fido_error(
+            "the security key plugged in does not hold the key that signed this archive \
+             (or that key was not stored on it when it was set up)",
+        )
+    }))
+}
+
+/// The FIDO application of a security key public key.
+fn application_of(key: &ssh_key::PublicKey) -> Option<&str> {
+    match key.key_data() {
+        ssh_key::public::KeyData::SkEd25519(k) => Some(k.application()),
+        ssh_key::public::KeyData::SkEcdsaSha2NistP256(k) => Some(k.application()),
+        _ => None,
+    }
+}
+
+/// Whether `assertion` is `key`'s signature over the proof challenge.
+fn proves(key: &ssh_key::PublicKey, assertion: &Assertion, nonce: &[u8; 32]) -> bool {
+    let Some(application) = application_of(key) else {
+        return false;
+    };
+    let signer = Fido2Signer {
+        public: key.clone(),
+        application: application.to_string(),
+        key_handle: Vec::new(),
+        require_pin: false,
+        pin: None,
+    };
+    let Ok(signature) = signer.ssh_signature(assertion) else {
+        return false;
+    };
+    SshSig::new(
+        key.key_data().clone(),
+        PROOF_NAMESPACE,
+        HashAlg::Sha512,
+        signature,
+    )
+    .is_ok_and(|sig| key.verify(PROOF_NAMESPACE, nonce, &sig).is_ok())
 }
 
 fn random(buf: &mut [u8]) -> Result<()> {
@@ -486,7 +642,7 @@ mod backend {
             dwVersion: WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_1,
             dwTimeoutMilliseconds: 60_000,
             dwAuthenticatorAttachment: WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM,
-            bRequireResidentKey: false.into(),
+            bRequireResidentKey: options.resident.into(),
             dwUserVerificationRequirement: if options.require_pin {
                 WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED
             } else {
@@ -516,16 +672,16 @@ mod backend {
         result
     }
 
-    pub(super) fn get_assertion(signer: &Fido2Signer, message: &[u8]) -> Result<Assertion> {
-        let rp_id = HSTRING::from(signer.application.as_str());
-        let mut message = message.to_vec();
+    pub(super) fn get_assertions(request: &AssertionRequest) -> Result<Vec<Assertion>> {
+        let rp_id = HSTRING::from(request.application);
+        let mut message = request.message.to_vec();
         let client_data = WEBAUTHN_CLIENT_DATA {
             dwVersion: WEBAUTHN_CLIENT_DATA_CURRENT_VERSION,
             cbClientDataJSON: message.len() as u32,
             pbClientDataJSON: message.as_mut_ptr(),
             pwszHashAlgId: WEBAUTHN_HASH_ALGORITHM_SHA_256,
         };
-        let mut handle = signer.key_handle.clone();
+        let mut handle = request.key_handle.map(<[u8]>::to_vec).unwrap_or_default();
         let mut credential = WEBAUTHN_CREDENTIAL {
             dwVersion: WEBAUTHN_CREDENTIAL_CURRENT_VERSION,
             cbId: handle.len() as u32,
@@ -535,15 +691,21 @@ mod backend {
         let get_options = WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS {
             dwVersion: WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_1,
             dwTimeoutMilliseconds: 60_000,
-            CredentialList: WEBAUTHN_CREDENTIALS {
-                cCredentials: 1,
-                pCredentials: &mut credential,
+            // No credential: the security key picks one it stores for the
+            // application (Windows asks which, if there are several).
+            CredentialList: if request.key_handle.is_some() {
+                WEBAUTHN_CREDENTIALS {
+                    cCredentials: 1,
+                    pCredentials: &mut credential,
+                }
+            } else {
+                WEBAUTHN_CREDENTIALS::default()
             },
             dwAuthenticatorAttachment: WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM,
-            dwUserVerificationRequirement: if signer.require_pin {
-                WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED
-            } else {
-                WEBAUTHN_USER_VERIFICATION_REQUIREMENT_DISCOURAGED
+            dwUserVerificationRequirement: match request.user_verification {
+                UserVerification::Required => WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED,
+                UserVerification::Preferred => WEBAUTHN_USER_VERIFICATION_REQUIREMENT_PREFERRED,
+                UserVerification::Discouraged => WEBAUTHN_USER_VERIFICATION_REQUIREMENT_DISCOURAGED,
             },
             ..Default::default()
         };
@@ -569,7 +731,7 @@ mod backend {
             }
         };
         unsafe { WebAuthNFreeAssertion(assertion) };
-        Ok(result)
+        Ok(vec![result])
     }
 }
 
@@ -585,6 +747,7 @@ mod backend {
         CredentialSupportedKeyType, MakeCredentialArgsBuilder,
     };
     use ctap_hid_fido2::public_key::PublicKeyType;
+    use ctap_hid_fido2::public_key_credential_user_entity::PublicKeyCredentialUserEntity;
     use ctap_hid_fido2::{FidoKeyHid, FidoKeyHidFactory, LibCfg};
 
     fn open() -> Result<FidoKeyHid> {
@@ -638,6 +801,22 @@ mod backend {
         };
         let mut builder =
             MakeCredentialArgsBuilder::new(&options.application, &challenge).key_type(key_type);
+        if options.resident {
+            let mut user_id = [0u8; 32];
+            random(&mut user_id)?;
+            let name = if options.comment.is_empty() {
+                "bpfs"
+            } else {
+                options.comment.as_str()
+            };
+            builder = builder
+                .resident_key()
+                .user_entity(&PublicKeyCredentialUserEntity::new(
+                    Some(&user_id),
+                    Some(name),
+                    Some(name),
+                ));
+        }
         builder = match options.pin.as_deref() {
             Some(pin) => builder.pin(pin),
             None => builder.without_pin_and_uv(),
@@ -665,25 +844,26 @@ mod backend {
         })
     }
 
-    pub(super) fn get_assertion(signer: &Fido2Signer, message: &[u8]) -> Result<Assertion> {
+    pub(super) fn get_assertions(request: &AssertionRequest) -> Result<Vec<Assertion>> {
         let device = open()?;
-        let mut builder = GetAssertionArgsBuilder::new(&signer.application, message)
-            .credential_id(&signer.key_handle);
-        builder = match (signer.require_pin, signer.pin.as_deref()) {
-            (true, Some(pin)) => builder.pin(pin),
-            _ => builder.without_pin_and_uv(),
+        let mut builder = GetAssertionArgsBuilder::new(request.application, request.message);
+        if let Some(handle) = request.key_handle {
+            builder = builder.credential_id(handle);
+        }
+        builder = match (request.user_verification, request.pin) {
+            (UserVerification::Discouraged, _) | (_, None) => builder.without_pin_and_uv(),
+            (_, Some(pin)) => builder.pin(pin),
         };
-        let mut assertions = device
+        let assertions = device
             .get_assertion_with_args(&builder.build())
             .map_err(describe)?;
-        let assertion = assertions
-            .drain(..)
-            .next()
-            .ok_or_else(|| fido_error("the security key returned no signature"))?;
-        Ok(Assertion {
-            auth_data: assertion.auth_data,
-            signature: assertion.signature,
-        })
+        Ok(assertions
+            .into_iter()
+            .map(|a| Assertion {
+                auth_data: a.auth_data,
+                signature: a.signature,
+            })
+            .collect())
     }
 }
 
@@ -750,6 +930,35 @@ mod tests {
         let public = PublicKey::parse(&enrolled.public_key().to_openssh().unwrap()).unwrap();
         assert!(public.verify(SignatureType::SshSig as u32, &hash, &bytes));
         assert!(!public.verify(SignatureType::SshSig as u32, &[0u8; 32], &bytes));
+    }
+
+    #[test]
+    fn proofs_verify_only_for_the_key_that_made_them() {
+        use p256::elliptic_curve::Generate;
+        let key = p256::ecdsa::SigningKey::generate_from_rng(&mut rand::rng());
+        let other = p256::ecdsa::SigningKey::generate_from_rng(&mut rand::rng());
+        let public = fake_enrolled(&key).public_key().clone();
+        let other_public = fake_enrolled(&other).public_key().clone();
+
+        let nonce = [0x11u8; 32];
+        let message = SshSig::signed_data(PROOF_NAMESPACE, HashAlg::Sha512, &nonce).unwrap();
+        let assertion = fake_assertion(&key, DEFAULT_APPLICATION, &message, 1);
+        assert!(proves(&public, &assertion, &nonce));
+        assert!(!proves(&other_public, &assertion, &nonce));
+        assert!(!proves(&public, &assertion, &[0x22u8; 32]));
+
+        // A proof is not a snapshot signature, even over the same bytes.
+        let signer = Fido2Signer::from_private_key(&fake_enrolled(&key), None).unwrap();
+        let sig = SshSig::new(
+            public.key_data().clone(),
+            PROOF_NAMESPACE,
+            HashAlg::Sha512,
+            signer.ssh_signature(&assertion).unwrap(),
+        )
+        .unwrap();
+        let bytes = sig.encode_vec().unwrap();
+        let as_snapshot_key = PublicKey::Ssh(public);
+        assert!(!as_snapshot_key.verify(SignatureType::SshSig as u32, &nonce, &bytes));
     }
 
     #[test]

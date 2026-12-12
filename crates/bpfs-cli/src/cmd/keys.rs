@@ -105,6 +105,18 @@ pub fn print_public_key(spec: &str) -> Result<()> {
     Ok(())
 }
 
+/// Asks the plugged-in security key which of `candidates` (the signers an
+/// archive names) it holds. See `fido2::find_held_key`.
+pub fn security_key_signer(candidates: &[PublicKey]) -> Result<PublicKey> {
+    let pin = if !fido2::system_asks_for_pin() && fido2::device_has_pin()? {
+        Some(read_pin("BPFS_FIDO2_PIN", "Security key PIN: ")?)
+    } else {
+        None
+    };
+    eprintln!("Touch your security key to show it holds the archive's signing key...");
+    Ok(fido2::find_held_key(candidates, pin.as_deref())?)
+}
+
 /// Lists the keys on the plugged-in PKCS#11 tokens, with the URI to pass to
 /// `--sign-key`.
 pub fn list_tokens(module: Option<&Path>) -> Result<()> {
@@ -122,7 +134,12 @@ pub fn list_tokens(module: Option<&Path>) -> Result<()> {
 
 /// Makes a new key on a FIDO2 security key and writes `out` (the key
 /// handle, an OpenSSH `-sk` key file) and `out.pub`.
-pub fn fido2_enroll(out: &str, algorithm: Fido2Algorithm, require_pin: bool) -> Result<()> {
+pub fn fido2_enroll(
+    out: &str,
+    algorithm: Fido2Algorithm,
+    require_pin: bool,
+    resident: bool,
+) -> Result<()> {
     let path = Path::new(out);
     for p in [path.to_path_buf(), public_path(path)] {
         if p.exists() {
@@ -132,6 +149,7 @@ pub fn fido2_enroll(out: &str, algorithm: Fido2Algorithm, require_pin: bool) -> 
     let mut options = EnrollOptions {
         algorithm,
         require_pin,
+        resident,
         comment: path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -140,6 +158,11 @@ pub fn fido2_enroll(out: &str, algorithm: Fido2Algorithm, require_pin: bool) -> 
     };
     if !fido2::system_asks_for_pin() && (require_pin || fido2::device_has_pin()?) {
         options.pin = Some(read_pin("BPFS_FIDO2_PIN", "Security key PIN: ")?);
+    }
+    if resident {
+        eprintln!(
+            "The key will be stored on the security key, so `verify --security-key` can find it."
+        );
     }
     eprintln!("Touch your security key to make the new key...");
     let key = fido2::enroll(&options)?;

@@ -83,6 +83,11 @@ enum Command {
         /// Also require the security key's PIN for every signature
         #[arg(long)]
         require_pin: bool,
+        /// Don't store the key on the security key. Saves one of its
+        /// credential slots, but `verify --security-key` then cannot find
+        /// it: verifying needs OUT.pub instead
+        #[arg(long)]
+        no_resident: bool,
     },
     /// List the keys on plugged-in PKCS#11 tokens (YubiKey PIV, smart
     /// cards) with the URI to pass to --sign-key
@@ -122,8 +127,13 @@ enum Command {
         /// Require every snapshot to be signed by this public key: hex, an
         /// OpenSSH public key or a PEM public key, or a file holding one
         /// (see `public-key`)
-        #[arg(long, value_name = "KEY")]
+        #[arg(long, value_name = "KEY", conflicts_with = "security_key")]
         public_key: Option<String>,
+        /// Require every snapshot to be signed by a key stored on the
+        /// plugged-in FIDO2 security key, with no key file: the security
+        /// key proves it holds the key that signed the archive (touch it)
+        #[arg(long)]
+        security_key: bool,
     },
 }
 
@@ -153,6 +163,7 @@ fn main() -> Result<()> {
             out,
             algorithm,
             require_pin,
+            no_resident,
         } => cmd::keys::fido2_enroll(
             &out,
             match algorithm {
@@ -160,6 +171,7 @@ fn main() -> Result<()> {
                 Fido2Alg::Ed25519 => bpfs_sign::fido2::Fido2Algorithm::Ed25519,
             },
             require_pin,
+            !no_resident,
         ),
         Command::Tokens { module } => cmd::keys::list_tokens(module.as_deref()),
         Command::Snapshots { archive } => cmd::snapshots::run(&archive),
@@ -179,6 +191,7 @@ fn main() -> Result<()> {
             archive,
             deep,
             public_key,
-        } => cmd::verify::run(&archive, deep, public_key.as_deref()),
+            security_key,
+        } => cmd::verify::run(&archive, deep, public_key.as_deref(), security_key),
     }
 }

@@ -136,6 +136,21 @@ pub fn verify_signatures<R>(archive: &Archive<R>, key: &PublicKey) -> Result<()>
     Ok(())
 }
 
+/// The distinct public keys the archive's SSH signatures name as their
+/// signers, in order of first use. Unchecked: see
+/// [`PublicKey::named_in_signature`].
+pub fn named_signers<R>(archive: &Archive<R>) -> Vec<PublicKey> {
+    let mut keys: Vec<PublicKey> = Vec::new();
+    for gen in &archive.generations {
+        if let Some(key) = PublicKey::named_in_signature(gen.signature_type, &gen.signature) {
+            if !keys.iter().any(|k| k.to_text() == key.to_text()) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
 /// How many generations carry a signature of any kind (not checked).
 pub fn signed_generation_count<R>(archive: &Archive<R>) -> usize {
     archive

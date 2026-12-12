@@ -318,6 +318,7 @@ pub async fn enroll_security_key(
     path: String,
     algorithm: String,
     require_pin: bool,
+    resident: bool,
     pin: Option<String>,
 ) -> Result<String, String> {
     use bpfs_sign::fido2::{self, EnrollOptions, Fido2Algorithm};
@@ -329,6 +330,7 @@ pub async fn enroll_security_key(
                 _ => Fido2Algorithm::EcdsaP256,
             },
             require_pin,
+            resident,
             pin: pin.filter(|p| !p.is_empty()),
             comment: key_path
                 .file_name()
@@ -345,6 +347,28 @@ pub async fn enroll_security_key(
         let key = fido2::enroll(&options).map_err(map_err)?;
         fido2::write_key_files(&key, &key_path).map_err(map_err)?;
         Ok(path)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+/// Asks the plugged-in security key to prove it holds the key that signed
+/// the archive at `path` (a touch), and returns that public key for Verify.
+/// Needs no key file.
+#[tauri::command]
+pub async fn security_key_signer(path: String, pin: Option<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let archive = open_archive(&path, &bpfs_core::progress::NoMonitor)?;
+        let candidates = bpfs_read::verify::named_signers(&archive);
+        let pin = pin.filter(|p| !p.is_empty());
+        if pin.is_none()
+            && !bpfs_sign::fido2::system_asks_for_pin()
+            && bpfs_sign::fido2::device_has_pin().map_err(map_err)?
+        {
+            return Err("Enter the security key's PIN on the Back up page first".to_string());
+        }
+        let key = bpfs_sign::fido2::find_held_key(&candidates, pin.as_deref()).map_err(map_err)?;
+        Ok(key.to_text().trim_end().to_string())
     })
     .await
     .map_err(map_err)?
