@@ -52,7 +52,7 @@ commit_parsers = [
 
 [bump]
 # The first release, when no v* tag exists yet.
-initial_tag = "v0.1.0"
-# While on 0.x, a breaking change bumps the minor version and a feature the patch version.
-breaking_always_bump_major = false
-features_always_bump_minor = false
+initial_tag = "v1.0.0"
+# A breaking change bumps the major version, a feature the minor version, anything else the patch version.
+breaking_always_bump_major = true
+features_always_bump_minor = true

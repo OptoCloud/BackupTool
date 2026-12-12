@@ -30,7 +30,7 @@ To check your commits before pushing: `scripts/check-commits.sh origin/develop H
 
 The project has one version, set in `[workspace.package]` in the root `Cargo.toml`. Every crate inherits it, the GUI takes it from its `Cargo.toml` (`tauri.conf.json` has no version on purpose), and `crates/gui/frontend/package.json` is kept in step by `scripts/set-version.sh`. Never edit versions by hand; the Release workflow sets them.
 
-Versions follow [SemVer](https://semver.org). While the version is `0.x`, the automatic bump makes a breaking change bump the minor version and anything else bump the patch version.
+Versions follow [SemVer](https://semver.org). The automatic bump makes a breaking change bump the major version, a `feat:` bump the minor version, and anything else bump the patch version. The first release, with no `v*` tag yet, is `v1.0.0` (`initial_tag` in `cliff.toml`).
 
 ## Making a release
 
