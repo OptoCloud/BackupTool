@@ -10,7 +10,7 @@ bpfs-core = { path = "../bpfs-core" }
 ciborium = "0.2"
 cryptoki = "0.12"
 ed25519-dalek = "3"
-getrandom = "0.3"
+getrandom = "0.4"
 p256 = { version = "0.14", features = ["ecdsa"] }
 p384 = { version = "0.14", features = ["ecdsa"] }
 sha2 = "0.11"
