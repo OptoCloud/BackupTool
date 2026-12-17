@@ -513,7 +513,7 @@ dependencies = [
  "cryptoki",
  "ctap-hid-fido2",
  "ed25519-dalek",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "p256",
  "p384",
  "rand",
